@@ -1,5 +1,6 @@
 const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
 const container = require('../../../utils/container');
+const currencyService = require('../../../utils/currencyService');
 
 module.exports = {
   data: new SlashCommandBuilder()
@@ -47,8 +48,8 @@ module.exports = {
         .setThumbnail(targetUser.displayAvatarURL({ dynamic: true }))
         .addFields(
           { name: '👤 User', value: `${targetUser.tag}`, inline: true },
-          { name: '💰 Wallet', value: `\`${walletCoins.toLocaleString()} coins\``, inline: true },
-          { name: '🏦 Bank', value: `\`${bankCoins.toLocaleString()} coins\``, inline: true },
+          { name: '💰 Wallet', value: `\`${currencyService.format(guildId, walletCoins)}\``, inline: true },
+          { name: '🏦 Bank', value: `\`${currencyService.format(guildId, bankCoins)}\``, inline: true },
           { name: '⭐ Level', value: `\`Level ${level}\``, inline: true },
           { name: '✨ XP', value: `\`${xp.toLocaleString()} XP\``, inline: true },
           { name: '📈 Progress %', value: `\`${progressPercent}% to next level\``, inline: true },
@@ -57,7 +58,7 @@ module.exports = {
         .setFooter({ text: 'Economy System • Vishwa Bot' })
         .setTimestamp();
 
-      await interaction.reply({ embeds: [embed] });
+      await interaction.reply({ embeds: [embed], ephemeral: true });
     } catch (error) {
       let errorId;
       if (container.has('errors')) {

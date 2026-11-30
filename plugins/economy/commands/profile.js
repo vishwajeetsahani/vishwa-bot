@@ -16,7 +16,7 @@ module.exports = {
   async execute(interaction, client) {
     // Generate profile card can take a bit (100-300ms) to load avatar over HTTP.
     // Defer the reply to avoid interaction time outs.
-    await interaction.deferReply();
+    await interaction.deferReply({ ephemeral: true });
 
     try {
       const targetUser = interaction.options.getUser('user') || interaction.user;
@@ -35,7 +35,6 @@ module.exports = {
       const walletCoins = economyService.getBalance(guildId, userId);
       const eco = db.economy.get(guildId, userId);
       const bankCoins = eco ? eco.bank : 0;
-      const streak = eco ? eco.current_streak : 0;
 
       const progressInfo = economyService.getProgress(userId, guildId);
       const level = progressInfo.level;
@@ -53,8 +52,8 @@ module.exports = {
         xp,
         requiredXp,
         progress: progressInfo.progress,
-        streak,
-        rank
+        rank,
+        vipTier: eco ? eco.vipTier : 0
       };
 
       // Generate card PNG buffer

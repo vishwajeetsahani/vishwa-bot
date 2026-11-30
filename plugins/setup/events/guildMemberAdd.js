@@ -41,6 +41,7 @@ module.exports = {
 
           try {
             const buffer = await imageService.generateWelcomeCard(member.user, guild, {
+              ...(cardConfig.welcomeConfig || {}),
               theme: cardConfig.welcomeTheme,
               bgType: cardConfig.welcomeBgType,
               bgValue: cardConfig.welcomeBgValue,

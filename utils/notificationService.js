@@ -8,6 +8,8 @@
  * -----------------------------------------------------------------------
  */
 
+const currencyService = require('./currencyService');
+
 class NotificationService {
   constructor() {
     this.announcementsCount = 0;
@@ -62,7 +64,7 @@ class NotificationService {
       admin_economy_command: '🛡️',
       admin_xp_command: '🛡️',
       quest: '🗺️',
-      shop: '🛒',
+      shop: '🛍️',
       rare_drop: '💎',
       achievement: '🏆',
       leaderboard: '📊',
@@ -222,18 +224,13 @@ class NotificationService {
     }
   }
 
-  async sendAnnouncement(guild, type, user, context = {}) {
-    const defaultTemplates = {
-      level_up: 'Congratulations {user}, you have leveled up to level **{level}**! 🎉'
-    };
-    const template = defaultTemplates[type] || 'Announcement: {reward}';
-
+  async sendAnnouncement(guild, title, template, user, context = {}) {
     return this._dispatchGeneric({
       guild,
-      type,
-      channelKey: 'announcementChannel',
+      type: 'announcement',
+      channelKey: 'announcementChannelId',
       importance: 'high',
-      title: 'Announcement Alert',
+      title,
       template,
       user,
       context: { ...context, user }
@@ -242,19 +239,19 @@ class NotificationService {
 
   async sendEconomyLog(guild, type, user, amount, context = {}) {
     const defaultTemplates = {
-      daily_reward: '{user} claimed their daily reward and earned **{coins} coins**! 🔥',
-      coins_added: 'Successfully added **{coins} coins** to {user}.',
-      coins_removed: 'Successfully removed **{coins} coins** from {user}.',
-      coins_set: 'Set {user}\'s coins balance to **{coins}**.',
-      coins_reset: 'Reset {user}\'s coins balance.',
+      daily_reward: '{user} claimed their daily reward and earned **{coins}**! 🔥',
+      coins_added: 'Successfully added **{coins}** to {user}.',
+      coins_removed: 'Successfully removed **{coins}** from {user}.',
+      coins_set: 'Set {user}\'s balance to **{coins}**.',
+      coins_reset: 'Reset {user}\'s balance.',
       xp_added: 'Successfully added **{xp} XP** to {user}.',
       xp_removed: 'Successfully removed **{xp} XP** from {user}.',
       xp_set: 'Set {user}\'s XP balance to **{xp}**.',
       xp_reset: 'Reset {user}\'s XP balance.',
-      deposit: '{user} deposited **{coins} coins** into the bank.',
-      withdraw: '{user} withdrew **{coins} coins** from the bank.',
-      reward_transaction: 'Rewarded {user} **{coins} coins** (Source: {reward}).',
-      trade: '{user} transferred **{coins} coins** to {target}. Reason: {reward}',
+      deposit: '{user} deposited **{coins}** into the bank.',
+      withdraw: '{user} withdrew **{coins}** from the bank.',
+      reward_transaction: 'Rewarded {user} **{coins}** (Source: {reward}).',
+      trade: '{user} transferred **{coins}** to {target}. Reason: {reward}',
       inventory_item: '{user} {action}ed **{quantity}x {item}** in their inventory.'
     };
 
@@ -271,7 +268,7 @@ class NotificationService {
       user,
       context: {
         ...context,
-        coins: amount,
+        coins: typeof amount === 'number' ? currencyService.format(guild.id, amount) : amount,
         xp: amount,
         reward: context.reason || context.source || ''
       }
@@ -318,13 +315,23 @@ class NotificationService {
   }
 
   async sendShopNotification(guild, type, user, context = {}) {
+    const username = user.username || user.displayName || 'Vishwa';
+    const rewardType = context.reward || 'role';
+    let rewardDesc = '';
+
+    if (rewardType.includes('role') || rewardType === 'vip_role') {
+      rewardDesc = `👑 ${type} Role Unlocked`;
+    } else {
+      rewardDesc = `📦 ${type} Unlocked`;
+    }
+
     return this._dispatchGeneric({
       guild,
-      type,
+      type: 'shop',
       channelKey: 'shopChannel',
       importance: 'low',
-      title: `Shop Update: ${type}`,
-      template: 'Shop purchase/refresh alert: {reward}',
+      title: `${username} purchased ${type}!`,
+      template: rewardDesc,
       user,
       context
     });

@@ -65,7 +65,7 @@ module.exports = {
 
       if (subcommand === 'add') {
         const amount = interaction.options.getInteger('amount');
-        const xpResult = economyService.addXP(targetUser.id, guildId, amount, 'ADMIN');
+        const xpResult = economyService.awardXp(guildId, targetUser.id, amount, 'ADMIN_COMMAND');
         newValue = xpResult.newXp;
 
         // Log to database

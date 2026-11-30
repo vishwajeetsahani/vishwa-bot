@@ -1,7 +1,8 @@
 const { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder } = require('discord.js');
 const container = require('../../../utils/container');
-const { enforceEconomyManager } = require('../middleware');
+const enforceEconomyManager = require('../middleware');
 const eventBus = require('../../../utils/eventBus');
+const currencyService = require('../../../utils/currencyService');
 
 module.exports = {
   data: new SlashCommandBuilder()
@@ -77,14 +78,14 @@ module.exports = {
 
         const embed = new EmbedBuilder()
           .setColor(0x5865F2)
-          .setTitle('💰 Coins Added')
-          .setDescription(`Successfully added coins to ${targetUser}'s wallet.`)
+          .setTitle(`💰 ${currencyService.getName(guildId)} Added`)
+          .setDescription(`Successfully added ${currencyService.getName(guildId)} to ${targetUser}'s wallet.`)
           .addFields(
             { name: '👤 Moderator', value: `<@${moderatorId}>`, inline: true },
             { name: '🎯 Target', value: `<@${targetUser.id}>`, inline: true },
-            { name: '💵 Amount Added', value: `\`${amount.toLocaleString()} coins\``, inline: true },
-            { name: '📈 Old Balance', value: `\`${previousValue.toLocaleString()} coins\``, inline: true },
-            { name: '📉 New Balance', value: `\`${newValue.toLocaleString()} coins\``, inline: true },
+            { name: `💵 Amount Added`, value: `\`${currencyService.format(guildId, amount)}\``, inline: true },
+            { name: '📈 Old Balance', value: `\`${currencyService.format(guildId, previousValue)}\``, inline: true },
+            { name: '📉 New Balance', value: `\`${currencyService.format(guildId, newValue)}\``, inline: true },
             { name: '📝 Reason', value: reason }
           )
           .setTimestamp();
@@ -101,7 +102,7 @@ module.exports = {
           type: 'admin_economy_command',
           adminId: moderatorId,
           targetId: targetUser.id,
-          context: { reward: `Added ${amount} coins. Reason: ${reason}` }
+          context: { reward: `Added ${currencyService.format(guildId, amount)}. Reason: ${reason}` }
         });
 
         return interaction.editReply({ embeds: [embed] });
@@ -111,7 +112,7 @@ module.exports = {
         const amount = interaction.options.getInteger('amount');
         if (previousValue < amount) {
           return interaction.editReply({
-            content: `❌ Target user only has **${previousValue.toLocaleString()} coins**. Cannot remove **${amount.toLocaleString()} coins**.`,
+            content: `❌ Target user only has **${currencyService.format(guildId, previousValue)}**. Cannot remove **${currencyService.format(guildId, amount)}**.`,
             ephemeral: true
           });
         }
@@ -122,14 +123,14 @@ module.exports = {
 
         const embed = new EmbedBuilder()
           .setColor(0x5865F2)
-          .setTitle('💰 Coins Removed')
-          .setDescription(`Successfully removed coins from ${targetUser}'s wallet.`)
+          .setTitle(`💰 ${currencyService.getName(guildId)} Removed`)
+          .setDescription(`Successfully removed ${currencyService.getName(guildId)} from ${targetUser}'s wallet.`)
           .addFields(
             { name: '👤 Moderator', value: `<@${moderatorId}>`, inline: true },
             { name: '🎯 Target', value: `<@${targetUser.id}>`, inline: true },
-            { name: '💵 Amount Removed', value: `\`${amount.toLocaleString()} coins\``, inline: true },
-            { name: '📈 Old Balance', value: `\`${previousValue.toLocaleString()} coins\``, inline: true },
-            { name: '📉 New Balance', value: `\`${newValue.toLocaleString()} coins\``, inline: true },
+            { name: `💵 Amount Removed`, value: `\`${currencyService.format(guildId, amount)}\``, inline: true },
+            { name: '📈 Old Balance', value: `\`${currencyService.format(guildId, previousValue)}\``, inline: true },
+            { name: '📉 New Balance', value: `\`${currencyService.format(guildId, newValue)}\``, inline: true },
             { name: '📝 Reason', value: reason }
           )
           .setTimestamp();
@@ -146,7 +147,7 @@ module.exports = {
           type: 'admin_economy_command',
           adminId: moderatorId,
           targetId: targetUser.id,
-          context: { reward: `Removed ${amount} coins. Reason: ${reason}` }
+          context: { reward: `Removed ${currencyService.format(guildId, amount)}. Reason: ${reason}` }
         });
 
         return interaction.editReply({ embeds: [embed] });
@@ -161,13 +162,13 @@ module.exports = {
 
         const embed = new EmbedBuilder()
           .setColor(0x5865F2)
-          .setTitle('💰 Coins Set')
+          .setTitle(`💰 ${currencyService.getName(guildId)} Set`)
           .setDescription(`Successfully set ${targetUser}'s wallet balance.`)
           .addFields(
             { name: '👤 Moderator', value: `<@${moderatorId}>`, inline: true },
             { name: '🎯 Target', value: `<@${targetUser.id}>`, inline: true },
-            { name: '📈 Old Balance', value: `\`${previousValue.toLocaleString()} coins\``, inline: true },
-            { name: '📉 New Balance', value: `\`${newValue.toLocaleString()} coins\``, inline: true },
+            { name: '📈 Old Balance', value: `\`${currencyService.format(guildId, previousValue)}\``, inline: true },
+            { name: '📉 New Balance', value: `\`${currencyService.format(guildId, newValue)}\``, inline: true },
             { name: '📝 Reason', value: reason }
           )
           .setTimestamp();
@@ -184,7 +185,7 @@ module.exports = {
           type: 'admin_economy_command',
           adminId: moderatorId,
           targetId: targetUser.id,
-          context: { reward: `Set wallet balance to ${amount} coins. Reason: ${reason}` }
+          context: { reward: `Set wallet balance to ${currencyService.format(guildId, amount)}. Reason: ${reason}` }
         });
 
         return interaction.editReply({ embeds: [embed] });
@@ -204,13 +205,13 @@ module.exports = {
 
         const embed = new EmbedBuilder()
           .setColor(0x5865F2)
-          .setTitle('💰 Coins Reset')
-          .setDescription(`Successfully reset all wallet and bank coins for ${targetUser}.`)
+          .setTitle(`💰 ${currencyService.getName(guildId)} Reset`)
+          .setDescription(`Successfully reset all wallet and bank balances for ${targetUser}.`)
           .addFields(
             { name: '👤 Moderator', value: `<@${moderatorId}>`, inline: true },
             { name: '🎯 Target', value: `<@${targetUser.id}>`, inline: true },
-            { name: '📈 Previous Wallet', value: `\`${previousValue.toLocaleString()} coins\``, inline: true },
-            { name: '🏦 Previous Bank', value: `\`${bankCoins.toLocaleString()} coins\``, inline: true },
+            { name: '📈 Previous Wallet', value: `\`${currencyService.format(guildId, previousValue)}\``, inline: true },
+            { name: '🏦 Previous Bank', value: `\`${currencyService.format(guildId, bankCoins)}\``, inline: true },
             { name: '📝 Reason', value: reason }
           )
           .setTimestamp();

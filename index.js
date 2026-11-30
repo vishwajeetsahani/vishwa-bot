@@ -38,8 +38,18 @@ const notificationService = require('./utils/notificationService');
 const templateEngine = require('./utils/templateEngine');
 const { ModerationService } = require('./utils/moderationService');
 const { EconomyService } = require('./plugins/economy/services/EconomyService');
+const questService = require('./plugins/economy/services/QuestService');
+const questEngine = require('./plugins/economy/services/QuestEngine');
+const questGenerator = require('./plugins/economy/services/QuestGenerator');
+const questPanel = require('./plugins/economy/services/QuestPanel');
+const economyPanel = require('./plugins/economy/services/EconomyPanel');
+const shopPanel = require('./plugins/economy/services/ShopPanel');
+const activityFeedService = require('./utils/ActivityFeedService');
+const vipService = require('./plugins/economy/services/VipService');
 
+// ---------------------------------------------------------------------
 // Register all core services in Service Container on bootstrap
+// ---------------------------------------------------------------------
 container.register('db', database);
 container.register('eventBus', eventBus);
 container.register('scheduler', scheduler);
@@ -50,9 +60,19 @@ container.register('embeds', embedBuilder);
 container.register('components', componentBuilder);
 container.register('image', imageService);
 container.register('notifications', notificationService);
+const currencyService = require('./utils/currencyService');
+container.register('currencyService', currencyService);
 container.register('templates', templateEngine);
 container.register('moderation', ModerationService);
 container.register('economy', EconomyService);
+container.register('questService', questService);
+container.register('questEngine', questEngine);
+container.register('questGenerator', questGenerator);
+container.register('questPanel', questPanel);
+container.register('economyPanel', economyPanel);
+container.register('shopPanel', shopPanel);
+container.register('activityFeed', activityFeedService);
+container.register('vipService', vipService);
 
 // ---------------------------------------------------------------------
 // Validate required environment variables before doing anything else
@@ -71,31 +91,49 @@ if (!process.env.DISCORD_TOKEN) {
 //  - GuildMessages: required to receive message content events
 //  - MessageContent: required to read message text for commands/automod (PRIVILEGED)
 //  - GuildModeration: ban/kick related events
+//  - GuildVoiceStates: voice activity tracking for quests
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
-    GatewayIntentBits.GuildModeration
+    GatewayIntentBits.GuildModeration,
+    GatewayIntentBits.GuildVoiceStates,
+    GatewayIntentBits.GuildMessageReactions,
+    GatewayIntentBits.DirectMessages
   ],
-  partials: [Partials.Message, Partials.Channel, Partials.GuildMember]
+  partials: [Partials.Message, Partials.Channel, Partials.GuildMember, Partials.Reaction]
 });
 
 container.register('client', client);
+
+const { startApiServer } = require('./api');
 
 (async () => {
   try {
     // Initialize WebAssembly sql.js database first
     await database.init();
 
+    // Start 6-hour automatic database backup worker
+    const backupManager = require('./utils/backupManager');
+    backupManager.startAutoBackupWorker(6);
+
     // Ensure data files exist (fresh deployments won't crash)
     database.ensureDataFiles();
     migrate();
 
+    // Start Dashboard REST API Server
+    const apiServer = startApiServer(process.env.API_PORT || 3001);
+    container.register('apiServer', apiServer);
+
     // Load commands and events
     loadEvents(client);
     loadPlugins(client);
+
+    // Initialize Quest Engine & Generator
+    questEngine.init(client);
+    questGenerator.startRotationWorker(client);
 
     // Centralized entity resolvers
     const resolveGuild = async (guildId) => {
@@ -108,26 +146,32 @@ container.register('client', client);
     };
 
     // Register global Level Up notification subscriber
+    //
+    // v5: this is the SINGLE level-up announcement path. It posts ONE public
+    // message via XpService.sendLevelUpNotification, which resolves the
+    // channel named 'level-up' when no level-up channel ID is configured
+    // (and dedupes repeat fires for the same level). Previously this
+    // subscriber ALSO posted via notificationService.sendAnnouncement while
+    // awardXp posted via XpService directly — and awardXp published the
+    // event twice — so a level-up could produce several messages.
     eventBus.subscribe('userLevelUp', async ({ guildId, userId, oldLevel, newLevel, xp }) => {
       console.log(`[TRACE] Event Received: userLevelUp. guildId: ${guildId}, userId: ${userId}, oldLevel: ${oldLevel}, newLevel: ${newLevel}`);
       try {
-        const guild = await resolveGuild(guildId);
-        if (!guild) {
-          console.log(`[TRACE] Guild ${guildId} not found/resolved. Returning.`);
-          return;
-        }
-        console.log(`[TRACE] Config Loaded for guild: ${guild.name}`);
-        const user = await resolveUser(userId);
-        if (!user) {
-          console.log(`[TRACE] User ${userId} not found/resolved. Returning.`);
-          return;
-        }
-        console.log(`[TRACE] Notification Received: Calling notificationService.sendAnnouncement`);
-        const result = await notificationService.sendAnnouncement(guild, 'level_up', user, { level: newLevel, xp });
-        if (result) {
-          console.log(`[TRACE] Message Sent: Announcement message ID ${result.id}`);
+        const { XpService } = require('./plugins/economy/services/XpService');
+        const result = await XpService.sendLevelUpNotification(guildId, userId, newLevel);
+        if (result && result.success) {
+          console.log(`[TRACE] Level-up announcement sent to channel ${result.channelId}`);
+        } else if (result && result.deduped) {
+          console.log(`[TRACE] Level-up announcement deduped for user ${userId} (Level ${newLevel})`);
         } else {
-          console.log(`[TRACE] Message Skipped/Failed in NotificationService`);
+          console.log(`[TRACE] Level-up announcement skipped (no #level-up channel found or notifications disabled)`);
+        }
+
+        // Dispatch level rewards (Coins, Roles, Items, Badges) — once.
+        const guild = await resolveGuild(guildId);
+        const user = await resolveUser(userId);
+        if (guild && user) {
+          await XpService.processLevelUpRewards(guild, user, newLevel);
         }
       } catch (err) {
         console.log('[TRACE] Error in userLevelUp subscriber:', err);
@@ -305,6 +349,66 @@ container.register('client', client);
         if (result) console.log(`[TRACE] Message Sent: Inventory Update ID ${result.id}`);
       } catch (err) {
         console.log('[TRACE] Error in inventoryUpdate subscriber:', err);
+      }
+    });
+
+    // -----------------------------------------------------------------------
+    // Economy Activity Feed — privacy-safe public announcements
+    // Posts ONLY the action name. Never posts amounts, balances, or stats.
+    // -----------------------------------------------------------------------
+    const activityFeed = container.resolve('activityFeed');
+
+    // Daily / Weekly / Monthly reward claims
+    eventBus.subscribe('economyLog', async ({ guildId, type, userId, amount }) => {
+      try {
+        if (!['daily_reward', 'weekly_reward', 'monthly_reward'].includes(type)) return;
+        const user = await resolveUser(userId);
+        if (!user) return;
+        const coinSuffix = amount !== undefined ? `\n+${amount} Coins` : '';
+        const messages = {
+          daily_reward:   `📅 ${user} claimed their Daily Reward!${coinSuffix}`,
+          weekly_reward:  `🎉 ${user} claimed their Weekly Reward!${coinSuffix}`,
+          monthly_reward: `🏆 ${user} claimed their Monthly Reward!${coinSuffix}`
+        };
+        await activityFeed.post(guildId, messages[type]);
+      } catch (err) {
+        console.error('[ActivityFeed] Error in economyLog feed subscriber:', err.message);
+      }
+    });
+
+    // Shop purchase
+    eventBus.subscribe('shopPurchase', async ({ guildId, userId, itemName }) => {
+      try {
+        const user = await resolveUser(userId);
+        if (!user) return;
+        const name = itemName || 'an item';
+        await activityFeed.post(guildId, `🛒 ${user} purchased **${name}**.`);
+      } catch (err) {
+        console.error('[ActivityFeed] Error in shopPurchase feed subscriber:', err.message);
+      }
+    });
+
+    // Quest completion
+    eventBus.subscribe('questComplete', async ({ guildId, userId, questName, isSocial }) => {
+      try {
+        const user = await resolveUser(userId);
+        if (!user) return;
+        const name = questName || 'a quest';
+        const emoji = isSocial ? '🎯' : '⚔️';
+        await activityFeed.post(guildId, `${emoji} ${user} completed **${name}**.`);
+      } catch (err) {
+        console.error('[ActivityFeed] Error in questComplete feed subscriber:', err.message);
+      }
+    });
+
+    // Level up
+    eventBus.subscribe('userLevelUp', async ({ guildId, userId, newLevel }) => {
+      try {
+        const user = await resolveUser(userId);
+        if (!user) return;
+        await activityFeed.post(guildId, `🏆 ${user} reached Level **${newLevel}**!`);
+      } catch (err) {
+        console.error('[ActivityFeed] Error in userLevelUp feed subscriber:', err.message);
       }
     });
 

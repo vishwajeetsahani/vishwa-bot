@@ -38,6 +38,7 @@ module.exports = {
 
           try {
             const buffer = await imageService.generateGoodbyeCard(member.user, guild, {
+              ...(cardConfig.goodbyeConfig || {}),
               theme: cardConfig.goodbyeTheme,
               bgType: cardConfig.goodbyeBgType,
               bgValue: cardConfig.goodbyeBgValue,

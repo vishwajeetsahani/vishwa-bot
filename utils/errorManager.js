@@ -51,6 +51,32 @@ class ErrorManager {
     console.error(`[ErrorManager] [ID: ${errorId}] Error in context "${context}":`, error.message);
     return errorId;
   }
+
+  /**
+   * Retrieves recent error log objects.
+   * @param {number} limit 
+   * @returns {Array}
+   */
+  getRecentLogs(limit = 5) {
+    try {
+      if (!fs.existsSync(this.logDir)) return [];
+      const files = fs.readdirSync(this.logDir)
+        .filter(f => f.startsWith('crash_') && f.endsWith('.json'))
+        .sort((a, b) => b.localeCompare(a))
+        .slice(0, limit);
+
+      return files.map(file => {
+        try {
+          const content = fs.readFileSync(path.join(this.logDir, file), 'utf8');
+          return JSON.parse(content);
+        } catch {
+          return null;
+        }
+      }).filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
 }
 
 module.exports = new ErrorManager();
