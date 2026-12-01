@@ -175,6 +175,8 @@ First: click ✅ Verify in <#1577318996716290179> to unlock the server, then pic
         announcement_channel_id TEXT DEFAULT NULL,
         leaderboard_channel_id TEXT DEFAULT NULL,
         daily_channel_id TEXT DEFAULT NULL,
+        daily_reminder_enabled BOOLEAN DEFAULT 1,
+        daily_reminder_interval_minutes INTEGER DEFAULT 120,
         admin_log_channel_id TEXT DEFAULT NULL,
         verify_channel_id TEXT DEFAULT NULL,
         verify_message_id TEXT DEFAULT NULL,
@@ -1145,6 +1147,10 @@ First: click ✅ Verify in <#1577318996716290179> to unlock the server, then pic
     try { this.db.exec('ALTER TABLE economy ADD COLUMN monthly_claimed BOOLEAN DEFAULT 0'); } catch (e) {}
     try { this.db.exec('ALTER TABLE economy ADD COLUMN vip_tier INTEGER DEFAULT 0'); } catch (e) {}
 
+    // v6.17: daily / quest reminder settings (ReminderService).
+    // Defaults ON / every 120 minutes; per-guild toggle + interval.
+    try { this.db.exec('ALTER TABLE guild_configs ADD COLUMN daily_reminder_enabled BOOLEAN DEFAULT 1'); } catch (e) {}
+    try { this.db.exec('ALTER TABLE guild_configs ADD COLUMN daily_reminder_interval_minutes INTEGER DEFAULT 120'); } catch (e) {}
     // v6.3: verification gate + bad-word filter columns for old DBs.
     try { this.db.exec('ALTER TABLE guild_configs ADD COLUMN verify_channel_id TEXT DEFAULT NULL'); } catch (e) {}
     try { this.db.exec('ALTER TABLE guild_configs ADD COLUMN verify_message_id TEXT DEFAULT NULL'); } catch (e) {}
@@ -1365,6 +1371,8 @@ class GuildConfigRepository {
     this.updateAnnouncementChannel = db.prepare('UPDATE guild_configs SET announcement_channel_id = ? WHERE guild_id = ?');
     this.updateLeaderboardChannel = db.prepare('UPDATE guild_configs SET leaderboard_channel_id = ? WHERE guild_id = ?');
     this.updateDailyChannel = db.prepare('UPDATE guild_configs SET daily_channel_id = ? WHERE guild_id = ?');
+    this.updateDailyReminderEnabled = db.prepare('UPDATE guild_configs SET daily_reminder_enabled = ? WHERE guild_id = ?');
+    this.updateDailyReminderInterval = db.prepare('UPDATE guild_configs SET daily_reminder_interval_minutes = ? WHERE guild_id = ?');
     this.updateAdminLogChannel = db.prepare('UPDATE guild_configs SET admin_log_channel_id = ? WHERE guild_id = ?');
     this.updateVerifyChannel = db.prepare('UPDATE guild_configs SET verify_channel_id = ? WHERE guild_id = ?');
     this.updateVerifyMessage = db.prepare('UPDATE guild_configs SET verify_message_id = ? WHERE guild_id = ?');
@@ -1429,6 +1437,8 @@ class GuildConfigRepository {
       if (updates.announcementChannel !== undefined) totalChanges += (this.updateAnnouncementChannel.run(updates.announcementChannel, guildId)?.changes || 0);
       if (updates.leaderboardChannel !== undefined) totalChanges += (this.updateLeaderboardChannel.run(updates.leaderboardChannel, guildId)?.changes || 0);
       if (updates.dailyChannel !== undefined) totalChanges += (this.updateDailyChannel.run(updates.dailyChannel, guildId)?.changes || 0);
+      if (updates.dailyReminderEnabled !== undefined) totalChanges += (this.updateDailyReminderEnabled.run(updates.dailyReminderEnabled ? 1 : 0, guildId)?.changes || 0);
+      if (updates.dailyReminderIntervalMinutes !== undefined) totalChanges += (this.updateDailyReminderInterval.run(Math.max(30, Math.min(1440, parseInt(updates.dailyReminderIntervalMinutes) || 120)), guildId)?.changes || 0);
       if (updates.adminLogChannel !== undefined) totalChanges += (this.updateAdminLogChannel.run(updates.adminLogChannel, guildId)?.changes || 0);
       if (updates.verifyChannel !== undefined) totalChanges += (this.updateVerifyChannel.run(updates.verifyChannel, guildId)?.changes || 0);
       if (updates.verifyMessageId !== undefined) totalChanges += (this.updateVerifyMessage.run(updates.verifyMessageId, guildId)?.changes || 0);
@@ -1503,6 +1513,8 @@ class GuildConfigRepository {
       announcementChannel: row.announcement_channel_id,
       leaderboardChannel: row.leaderboard_channel_id,
       dailyChannel: row.daily_channel_id,
+      dailyReminderEnabled: row.daily_reminder_enabled === undefined ? true : !!row.daily_reminder_enabled,
+      dailyReminderIntervalMinutes: row.daily_reminder_interval_minutes ?? 120,
       adminLogChannel: row.admin_log_channel_id,
       verifyChannel: row.verify_channel_id,
       verifyMessageId: row.verify_message_id,
@@ -3689,6 +3701,25 @@ class UserQuestProgressRepository {
     this.configs.get(guildId);
     const rows = this.selectAllUserStmt.all(guildId, userId);
     return rows.map((r) => this._mapProgress(r));
+  }
+
+  /**
+   * v6.17: members with completed-but-unclaimed quests, for the quest
+   * nudge in ReminderService. No ready-made query existed — this is
+   * the minimal one. Returns [{ userId, unclaimed }] (one row per
+   * member, only members who actually have something to claim).
+   * @param {string} guildId
+   * @returns {Array<{userId:string, unclaimed:number}>}
+   */
+  getUnclaimedCompleted(guildId) {
+    this.configs.get(guildId);
+    const rows = this.db.prepare(`
+      SELECT user_id AS userId, COUNT(*) AS unclaimed
+      FROM user_quest_progress
+      WHERE guild_id = ? AND completed = 1 AND claimed = 0
+      GROUP BY user_id
+    `).all(guildId);
+    return rows.map((r) => ({ userId: r.userId, unclaimed: r.unclaimed || 0 }));
   }
 
   saveProgress(guildId, userId, questId, data) {

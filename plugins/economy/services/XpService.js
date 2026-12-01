@@ -79,8 +79,8 @@ class XpService {
     this.voiceTimer = null;
   }
 
-  awardXp(guildId, userId, amount, source = 'API') {
-    return EconomyService.awardXp(guildId, userId, amount, source);
+  awardXp(guildId, userId, amount, source = 'API', recordDaily = true) {
+    return EconomyService.awardXp(guildId, userId, amount, source, recordDaily);
   }
 
   // -----------------------------------------------------------------------
@@ -350,7 +350,11 @@ class XpService {
 
       // Perform updates
       if (finalXp > 0) {
-        EconomyService.awardXp(guildId, userId, finalXp, 'MESSAGE');
+        // v6.17: recordDaily=false — the incrementUserDaily call just
+        // below already records this chat XP (with coins). Letting
+        // awardXp record it too would double-count it in the
+        // weekly/monthly leaderboard windows and break the daily caps.
+        EconomyService.awardXp(guildId, userId, finalXp, 'MESSAGE', false);
       }
       if (finalCoins > 0) {
         EconomyService.addCoins(guildId, userId, finalCoins, 'CHAT', 'Chat activity reward');
@@ -496,7 +500,7 @@ class XpService {
             const vXp = settings.enableXp ? Math.round(settings.voiceXpPerMinute * xpMultiplier) : 0;
             const vCoins = settings.enableCoins ? Math.round(settings.voiceCoinReward * coinMultiplier) : 0;
 
-            if (vXp > 0) EconomyService.addXP(userId, guildId, vXp, 'VOICE');
+            if (vXp > 0) EconomyService.awardXp(guildId, userId, vXp, 'VOICE', false); // v6.17: recordDaily=false — incrementUserDaily below records it (with coins); awardXp recording too would double it.
             if (vCoins > 0) EconomyService.addCoins(guildId, userId, vCoins, 'VOICE', 'Voice activity reward');
 
             db.xpStats.incrementStats(guildId, { coins: vCoins, xp: vXp });

@@ -17,12 +17,41 @@
 const container = require('../../../utils/container');
 const database = require('../../../utils/database');
 const { findChannelByName } = require('../../../utils/channelLock');
-const { buildLeaderboardEmbed } = require('../../../utils/leaderboard');
+const { buildLeaderboardEmbed, buildWindowLeaderboardEmbed } = require('../../../utils/leaderboard');
 
 /** How often the board is edited. 1 hour (user said "one hours or two hours"). */
 const LEADERBOARD_UPDATE_INTERVAL_MS = 60 * 60 * 1000;
+/** How often the weekly/monthly due-check runs. The check itself is
+ *  cheap (date math + a history scan only when a post is actually
+ *  due), so hourly is plenty for a Monday-00:00 / 1st-00:00 cadence. */
+const PERIOD_POST_CHECK_INTERVAL_MS = 60 * 60 * 1000;
+const HISTORY_FETCH_LIMIT = 50; // max messages scanned per period-post check
 const PANEL_TYPE = 'leaderboard';
 const DEFAULT_CHANNEL_NAME = 'leaderboard';
+const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+
+/**
+ * Monday (UTC) of the week `now` is in, as YYYY-MM-DD. Used as the
+ * weekly post's label — the history guard matches on it.
+ * @param {Date} now
+ * @returns {string}
+ */
+function getWeekLabel(now) {
+  const d = new Date(now.getTime());
+  const day = d.getUTCDay(); // 0 = Sunday
+  const diffToMonday = day === 0 ? 6 : day - 1;
+  d.setUTCDate(d.getUTCDate() - diffToMonday);
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * Month label, e.g. 'December 2026'. Used as the monthly post's label.
+ * @param {Date} now
+ * @returns {string}
+ */
+function getMonthLabel(now) {
+  return `${MONTH_NAMES[now.getUTCMonth()]} ${now.getUTCFullYear()}`;
+}
 
 class LeaderboardService {
   getDb() {
@@ -130,6 +159,23 @@ class LeaderboardService {
       }
     }
 
+    // v6.17: delete any duplicate board messages in this channel
+    // (the live server had TWO identical boards). Keeps the board we
+    // just resolved/adopted; only bot-authored messages with the exact
+    // board title are ever deleted — weekly/monthly posts have
+    // different titles and are never touched.
+    try {
+      const { deleteDuplicateBoards } = require('../../../utils/panelAdopt');
+      const boardTitle = `🏆 Leaderboard — ${guild.name || 'Server'}`;
+      const cleanup = await deleteDuplicateBoards(channel, client, boardTitle, message ? message.id : null);
+      if (!message && cleanup.kept) {
+        message = cleanup.kept;
+        db.persistentPanels.set(guildId, PANEL_TYPE, channel.id, message.id, '🟢 Active');
+      }
+    } catch (e) {
+      console.warn(`[Leaderboard] Duplicate-board cleanup failed for guild ${guildId}:`, e.message);
+    }
+
     try {
       if (message) {
         await message.edit({ embeds: [embed] });
@@ -142,6 +188,90 @@ class LeaderboardService {
       console.error(`[Leaderboard] Failed to send/edit board in guild ${guildId}:`, err.message);
       db.persistentPanels.set(guildId, PANEL_TYPE, channel.id, null, '🔴 Missing');
     }
+  }
+
+  /**
+   * v6.17: has this period's leaderboard already been posted in the
+   * channel? Scans the last HISTORY_FETCH_LIMIT messages for a
+   * bot-authored embed whose title contains the period label
+   * ("Week of 2026-12-07" / "December 2026"). Same safety-net class
+   * as the YouTube notifier: the DB is wiped on every redeploy, so
+   * #leaderboard itself is the source of truth — a wiped DB can never
+   * cause the same week/month to be posted twice.
+   * Returns true = already posted (skip), false = safe to post,
+   * null = history unreadable (caller must skip this tick, never post
+   * blind — a leaderboard post is never urgent).
+   * @param {import('discord.js').TextChannel} channel
+   * @param {string} label period label, e.g. 'Week of 2026-12-07'
+   * @returns {Promise<boolean|null>}
+   */
+  async periodAlreadyPosted(channel, label) {
+    const client = this.getClient();
+    const botId = client && client.user ? client.user.id : null;
+    try {
+      if (!channel || !channel.messages || typeof channel.messages.fetch !== 'function') return null;
+      const fetched = await channel.messages.fetch({ limit: HISTORY_FETCH_LIMIT });
+      const values = fetched && typeof fetched.values === 'function' ? [...fetched.values()] : (Array.isArray(fetched) ? fetched : []);
+      for (const msg of values) {
+        if (!msg) continue;
+        if (botId && msg.author && msg.author.id !== botId) continue;
+        const emb = msg.embeds && msg.embeds[0];
+        if (emb && emb.title && String(emb.title).includes(label)) return true;
+      }
+      return false;
+    } catch (err) {
+      console.warn(`[Leaderboard] Period history check failed in "#${channel && channel.name}":`, err.message);
+      return null;
+    }
+  }
+
+  /**
+   * v6.17: post the weekly (Monday) and/or monthly (1st) leaderboard
+   * when due. `now` is injectable for tests. Weekly posts on Monday
+   * (UTC), monthly on the 1st (UTC); the hourly worker means the post
+   * lands on the first tick after 00:00 UTC. Each post is a NEW
+   * message (never an edit of the hourly board) and only goes to
+   * guilds where the #leaderboard channel exists.
+   * @param {import('discord.js').Client} client
+   * @param {Date} [now=new Date()]
+   * @returns {Promise<{weekly:number, monthly:number, skipped:number}>}
+   */
+  async maybePostPeriodBoards(client, now = new Date()) {
+    const db = this.getDb();
+    const result = { weekly: 0, monthly: 0, skipped: 0 };
+    const weeklyDue = now.getUTCDay() === 1;
+    const monthlyDue = now.getUTCDate() === 1;
+    if (!weeklyDue && !monthlyDue) return result;
+
+    for (const [guildId, guild] of client.guilds.cache) {
+      try {
+        const channel = await this.resolveChannel(guild);
+        if (!channel) continue;
+        const kinds = [];
+        if (weeklyDue) kinds.push(['weekly', `Week of ${getWeekLabel(now)}`]);
+        if (monthlyDue) kinds.push(['monthly', getMonthLabel(now)]);
+        for (const [kind, label] of kinds) {
+          const already = await this.periodAlreadyPosted(channel, label);
+          if (already === true) {
+            result.skipped += 1;
+            console.log(`[Leaderboard] ${kind} board for "${label}" already posted in guild ${guildId} — skipping.`);
+            continue;
+          }
+          if (already === null) {
+            result.skipped += 1;
+            console.log(`[Leaderboard] ${kind} board for "${label}" in guild ${guildId} — history unreadable, skipping this tick.`);
+            continue;
+          }
+          const embed = await buildWindowLeaderboardEmbed(client, db, guildId, guild.name, kind, label);
+          await channel.send({ embeds: [embed] });
+          result[kind] += 1;
+          console.log(`[Leaderboard] Posted ${kind} board ("${label}") in guild ${guildId}.`);
+        }
+      } catch (err) {
+        console.error(`[Leaderboard] Period board failed for guild ${guildId}:`, err.message);
+      }
+    }
+    return result;
   }
 
   /** Update the board for every guild the bot is in. */
@@ -174,8 +304,23 @@ class LeaderboardService {
         console.error('[Leaderboard] Scheduled board update failed:', err.message);
       });
     }, false);
+
+    // v6.17: weekly (Monday 00:00 UTC) + monthly (1st 00:00 UTC)
+    // leaderboard posts. Runs an immediate due-check on startup (the
+    // history guard makes a restart safe), then every hour.
+    this.maybePostPeriodBoards(client).catch((err) => {
+      console.error('[Leaderboard] Initial period-board check failed:', err.message);
+    });
+    scheduler.schedule('leaderboard-period-post-worker', PERIOD_POST_CHECK_INTERVAL_MS, async () => {
+      await this.maybePostPeriodBoards(client).catch((err) => {
+        console.error('[Leaderboard] Scheduled period-board check failed:', err.message);
+      });
+    }, false);
   }
 }
 
 module.exports = new LeaderboardService();
 module.exports.LEADERBOARD_UPDATE_INTERVAL_MS = LEADERBOARD_UPDATE_INTERVAL_MS;
+module.exports.PERIOD_POST_CHECK_INTERVAL_MS = PERIOD_POST_CHECK_INTERVAL_MS;
+module.exports.getWeekLabel = getWeekLabel;
+module.exports.getMonthLabel = getMonthLabel;

@@ -14,6 +14,7 @@
 const db = require('../../../utils/database');
 const { EmbedBuilder } = require('discord.js');
 const currencyService = require('../../../utils/currencyService');
+const { findChannelByName } = require('../../../utils/channelLock');
 
 class AnalyticsReportService {
   getSettings(guildId) {
@@ -296,6 +297,83 @@ class AnalyticsReportService {
 
     db.analyticsReports.logAction(guildId, 'DELETED', { channelId: settings.channelId, details: 'Deleted analytics message' });
     return { success: true };
+  }
+
+  // -----------------------------------------------------------------------
+  // Startup self-heal (v6.17)
+  // -----------------------------------------------------------------------
+
+  /**
+   * v6.17: make sure the periodic analytics report actually exists
+   * for a guild. Root cause of the live failure: the worker only edits
+   * when settings.enabled && channelId && messageId && status is
+   * 'ACTIVE' — and a DB wipe resets all of that to a fresh row with
+   * no channel/message (status 'NOT_CREATED'). Nothing ever recreated
+   * it (creation was dashboard-only), so the last live reports are
+   * from Jul 21 2026. Fix: on boot, resolve #member-stats by name
+   * (normalised), ADOPT the existing report message if one is still
+   * there (the July ones, by title '📊 Server Analytics'), otherwise
+   * create a fresh one — then the existing 30s worker edits it on its
+   * normal interval. Report format is NOT changed.
+   * @param {import('discord.js').Client} client
+   * @param {import('discord.js').Guild} guild
+   */
+  async ensureAnalyticsReport(client, guild) {
+    if (!client || !guild) return;
+    const guildId = guild.id;
+    try {
+      const settings = db.analyticsReports.get(guildId);
+      if (settings.enabled && settings.channelId && settings.messageId && settings.status === 'ACTIVE') {
+        // Already live — verify the message still exists; if it was
+        // deleted by hand, fall through and adopt/recreate it.
+        try {
+          const ch = guild.channels.cache.get(settings.channelId)
+            || await guild.channels.fetch(settings.channelId).catch(() => null);
+          const msg = ch && ch.messages ? await ch.messages.fetch(settings.messageId).catch(() => null) : null;
+          if (msg) return;
+        } catch (e) { /* fall through */ }
+      }
+
+      let channel = null;
+      if (settings.channelId) {
+        channel = guild.channels.cache.get(settings.channelId)
+          || await guild.channels.fetch(settings.channelId).catch(() => null);
+      }
+      if (!channel) {
+        channel = findChannelByName(guild, 'member-stats');
+      }
+      if (!channel) {
+        console.log(`[AnalyticsReportService] No #member-stats channel in guild ${guildId} — analytics report not created.`);
+        return;
+      }
+
+      // Adopt the existing report (the July 2026 ones) instead of
+      // posting a duplicate — paginated scan, the message is old.
+      try {
+        const { findBoardByTitle } = require('../../../utils/panelAdopt');
+        const existing = await findBoardByTitle(channel, client, '📊 Server Analytics', 500);
+        if (existing) {
+          db.analyticsReports.update(guildId, {
+            channelId: channel.id,
+            messageId: existing.id,
+            status: 'ACTIVE',
+            lastEditedAt: new Date().toISOString()
+          });
+          db.analyticsReports.logAction(guildId, 'ADOPTED', { channelId: channel.id, details: `Adopted existing analytics message ID ${existing.id}` });
+          console.log(`[AnalyticsReportService] Adopted existing analytics report ${existing.id} in guild ${guildId}.`);
+          return;
+        }
+      } catch (e) {
+        console.warn(`[AnalyticsReportService] Analytics adoption failed for guild ${guildId}:`, e.message);
+      }
+
+      const created = await this.createAnalyticsMessage(guildId, channel.id, client);
+      if (created && created.success) {
+        console.log(`[AnalyticsReportService] Created analytics report ${created.messageId} in guild ${guildId}.`);
+      }
+    } catch (err) {
+      console.error(`[AnalyticsReportService] ensureAnalyticsReport failed for guild ${guildId}:`, err.message);
+    }
   }
 
   // -----------------------------------------------------------------------

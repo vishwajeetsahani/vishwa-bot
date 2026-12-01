@@ -368,7 +368,7 @@ class EconomyService {
    * @param {string} [source='API']
    * @returns {object} { oldXp, newXp, oldLevel, newLevel, leveledUp }
    */
-  awardXp(guildId, userId, xpAmount, source = 'API') {
+  awardXp(guildId, userId, xpAmount, source = 'API', recordDaily = true) {
     if (typeof xpAmount !== 'number' || !Number.isInteger(xpAmount) || xpAmount < 0) {
       throw new Error('XP Amount must be a non-negative integer.');
     }
@@ -388,6 +388,18 @@ class EconomyService {
 
     // Step 4: Save database
     db.levels.updateXp(guildId, userId, newXp, newLevel);
+
+    // v6.17: record the XP in the per-day table so the weekly/monthly
+    // leaderboard windows count it. Quest, admin and pet XP all flow
+    // through here (recordDaily defaults true). Chat/voice pass
+    // recordDaily=false — XpService already records those itself (with
+    // coins) in incrementUserDaily, so recording here too would count
+    // them twice and break the daily XP/coin caps.
+    if (recordDaily && xpAmount > 0) {
+      try {
+        db.xpStats.incrementUserDaily(guildId, userId, xpAmount, 0);
+      } catch (e) { /* window stats must never fail the award */ }
+    }
 
     // Publish every XP gain so earn_xp quests track the real amount.
     // Previously earn_xp only advanced via userLevelUp (below), whose
@@ -438,15 +450,15 @@ class EconomyService {
   /**
    * Compatibility alias for addXP.
    */
-  addXP(userId, guildId, amount, source = 'CHAT') {
-    return this.awardXp(guildId, userId, amount, source);
+  addXP(userId, guildId, amount, source = 'CHAT', recordDaily = true) {
+    return this.awardXp(guildId, userId, amount, source, recordDaily);
   }
 
   /**
    * Compatibility layer for addXp.
    */
-  addXp(guildId, userId, amount, source = 'ADMIN') {
-    return this.awardXp(guildId, userId, amount, source);
+  addXp(guildId, userId, amount, source = 'ADMIN', recordDaily = true) {
+    return this.awardXp(guildId, userId, amount, source, recordDaily);
   }
 
   /**

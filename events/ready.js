@@ -75,6 +75,23 @@ module.exports = {
       leaderboardService.startSchedulerWorker(client);
     }
 
+    // Start Economy Board Worker (v6.17, 1 hour, edits the board in #daily)
+    const economyPanel = container.has('economyPanel') ? container.resolve('economyPanel') : require('../plugins/economy/services/EconomyPanel');
+    if (economyPanel && typeof economyPanel.startSchedulerWorker === 'function') {
+      economyPanel.startSchedulerWorker(client);
+    }
+
+    // Start Daily / Quest Reminder Worker (v6.17, sweep every 30 min,
+    // posts at most once per guild interval — default 2 hours)
+    try {
+      const reminderService = require('../plugins/economy/services/ReminderService');
+      if (reminderService && typeof reminderService.startSchedulerWorker === 'function') {
+        reminderService.startSchedulerWorker(client);
+      }
+    } catch (err) {
+      console.error('[Ready] Reminder worker failed to start:', err.message);
+    }
+
     // Start YouTube Auto-Notifier (v6.11) — polls the @vyntrixplays RSS
     // feed every 15 min and posts new videos to #youtube (fallback
     // #updates). First run seeds silently, so no old-video spam.

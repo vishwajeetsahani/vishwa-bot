@@ -185,6 +185,31 @@ async function runStartupSync(client) {
       console.error(`[StartupSync] Role-pick panel failed for guild ${guildId}:`, err.message);
     }
 
+    // 12. (v6.17) Economy Board in #daily: adopts the July 2026 board
+    //     in place (it had no refresh timer and no by-name fallback,
+    //     so it sat stale for months) and refreshes it; posts a fresh
+    //     one if none exists. The hourly worker keeps it fresh after.
+    try {
+      const economyPanel = container.has('economyPanel') ? container.resolve('economyPanel') : require('../plugins/economy/services/EconomyPanel');
+      if (economyPanel && typeof economyPanel.sendOrUpdatePanel === 'function') {
+        await economyPanel.sendOrUpdatePanel(guildId);
+      }
+    } catch (err) {
+      console.error(`[StartupSync] Economy Board refresh failed for guild ${guildId}:`, err.message);
+    }
+
+    // 13. (v6.17) Analytics report in #member-stats: adopts the July
+    //     2026 report in place (or creates one) so the 30s worker has
+    //     something to edit again. Nothing to do if it is already live.
+    try {
+      const { AnalyticsReportService } = require('../plugins/community/services/AnalyticsReportService');
+      if (AnalyticsReportService && typeof AnalyticsReportService.ensureAnalyticsReport === 'function') {
+        await AnalyticsReportService.ensureAnalyticsReport(client, guild);
+      }
+    } catch (err) {
+      console.error(`[StartupSync] Analytics report ensure failed for guild ${guildId}:`, err.message);
+    }
+
     console.log(`[StartupSync] Guild ${guild.name || guildId}: shop seeded, boards refreshed, leaderboard + stat pack checked.`);
   }
 }

@@ -39,6 +39,22 @@ class EconomyPanel {
       }
     }
 
+    // v6.17: fall back to the channel NAMED 'daily' (normalised, so a
+    // stylised name matches). Before this the board had NO by-name
+    // fallback at all — after a DB wipe the stored panel record was
+    // gone and the board silently never refreshed (live: last edited
+    // Jul 24 2026). The guild is needed for the name lookup.
+    let guild = client.guilds.cache.get(guildId)
+      || await client.guilds.fetch(guildId).catch(() => null);
+    if (!channelId && guild) {
+      const { findChannelByName } = require('../../../utils/channelLock');
+      const byName = findChannelByName(guild, 'daily');
+      if (byName) {
+        channelId = byName.id;
+        console.log(`[EconomyPanel] Economy channel auto-resolved to #${byName.name} (${channelId}) in guild ${guildId}`);
+      }
+    }
+
     if (!channelId) {
       console.warn(`[EconomyPanel] No channel configured for Economy Panel in guild ${guildId}`);
       return;
@@ -132,6 +148,21 @@ class EconomyPanel {
       message = await channel.messages.fetch(panelRecord.messageId).catch(() => null);
     }
 
+    // v6.17: adopt the board the bot already posted when the stored
+    // message ID is gone (DB wiped on redeploy). The July 2026 board
+    // is old and may be unpinned, so the paginated finder is used —
+    // adoptPinnedBoard's 50-message window cannot reach it. Adopting
+    // edits it in place; only if nothing is found is a fresh board
+    // posted. Same pattern as the Shop/Quest boards.
+    if (!message) {
+      const { findBoardByTitle } = require('../../../utils/panelAdopt');
+      message = await findBoardByTitle(channel, client, 'Server Economy Board', 500);
+      if (message) {
+        db.persistentPanels.set(guildId, 'economy', channelId, message.id, '🟢 Active');
+        console.log(`[EconomyPanel] Adopted existing Economy Board ${message.id} in guild ${guildId}`);
+      }
+    }
+
     try {
       if (message) {
         await message.edit({ embeds: [embed], components: [row1, row2] });
@@ -144,6 +175,40 @@ class EconomyPanel {
       console.error('[EconomyPanel] Error sending/editing economy panel message:', err);
       db.persistentPanels.set(guildId, 'economy', channelId, null, '🔴 Missing');
     }
+  }
+
+  /**
+   * v6.17: hourly refresh worker — the Economy Board had NO refresh
+   * timer and was never started from ready.js or startupSync, which
+   * is why it sat on the July 2026 text for months. Runs once
+   * immediately on startup, then every hour (same cadence as the
+   * leaderboard board).
+   * @param {import('discord.js').Client} client
+   */
+  startSchedulerWorker(client) {
+    const scheduler = container.has('scheduler') ? container.resolve('scheduler') : null;
+    if (!scheduler) return;
+
+    const refreshAll = async () => {
+      if (!client || !client.guilds) return;
+      for (const [guildId] of client.guilds.cache) {
+        try {
+          await this.sendOrUpdatePanel(guildId);
+        } catch (err) {
+          console.error(`[EconomyPanel] Board refresh failed for guild ${guildId}:`, err.message);
+        }
+      }
+    };
+
+    refreshAll().catch((err) => {
+      console.error('[EconomyPanel] Initial board refresh failed:', err.message);
+    });
+
+    scheduler.schedule('economy-board-refresh-worker', 60 * 60 * 1000, async () => {
+      await refreshAll().catch((err) => {
+        console.error('[EconomyPanel] Scheduled board refresh failed:', err.message);
+      });
+    }, false);
   }
 
   async handleInteraction(interaction) {

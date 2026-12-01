@@ -16,6 +16,75 @@ class QuestPanel {
   }
 
   /**
+   * Resolve the #quest channel for a guild: the admin's configured
+   * quest channel (from /community setup) first, then the stored
+   * questChannelId, then the channel NAMED 'quest'. Factored out of
+   * sendOrUpdatePanel so the reset announcement (v6.17) resolves the
+   * same channel the same way.
+   * @param {string} guildId
+   * @returns {Promise<import('discord.js').TextChannel|null>}
+   */
+  async resolveQuestChannel(guildId) {
+    const db = this.getDb();
+    const client = this.getClient();
+    if (!client) return null;
+
+    let settings = db.questSettings.get(guildId);
+    const conf = db.configs.get(guildId);
+    let channelId = (conf && conf.questChannel) || (settings ? settings.questChannelId : null);
+
+    let guild = client.guilds.cache.get(guildId)
+      || await client.guilds.fetch(guildId).catch(() => null);
+    if (!channelId && guild) {
+      const { findChannelByName } = require('../../../utils/channelLock');
+      const byName = findChannelByName(guild, 'quest');
+      if (byName) {
+        channelId = byName.id;
+        try { db.questSettings.update(guildId, { questChannelId: channelId }); } catch (e) { /* best effort */ }
+        console.log(`[QuestPanel] Quest channel auto-resolved to #${byName.name} (${channelId}) in guild ${guildId}`);
+      }
+    }
+
+    if (!channelId) {
+      console.warn(`[QuestPanel] No quest channel configured or found for guild ${guildId} — skipping.`);
+      return null;
+    }
+
+    const channel = (guild && (guild.channels.cache.get(channelId)
+      || await guild.channels.fetch(channelId).catch(() => null)))
+      || client.channels.cache.get(channelId)
+      || await client.channels.fetch(channelId).catch(() => null);
+
+    if (!channel) {
+      console.warn(`[QuestPanel] Configured channel ${channelId} not found in cache/fetch for guild ${guildId}`);
+      return null;
+    }
+    return channel;
+  }
+
+  /**
+   * v6.17: user-facing quest-reset announcement, posted in #quest
+   * when the rotation worker rolls a REAL Daily/Weekly/Monthly reset
+   * (never on the silent first seed after a fresh DB). Short, plain,
+   * no pings — members learn new quests are up without opening
+   * #quest-log.
+   * @param {string} guildId
+   * @param {string} rType 'Daily' | 'Weekly' | 'Monthly'
+   */
+  async sendQuestAnnouncement(guildId, rType) {
+    const channel = await this.resolveQuestChannel(guildId);
+    if (!channel) return;
+    const period = (rType || 'Daily').toLowerCase();
+    const text = `🔄 New ${period} quests are up — check the board and claim your rewards!`;
+    try {
+      await channel.send({ content: text });
+      console.log(`[QuestPanel] Posted ${rType} reset announcement in guild ${guildId}.`);
+    } catch (err) {
+      console.error(`[QuestPanel] Failed to post ${rType} reset announcement in guild ${guildId}:`, err.message);
+    }
+  }
+
+  /**
    * Send or edit the persistent Quest Panel message in the configured channel.
    * Self-healing: if the message is deleted, automatically recreate it.
    */
@@ -169,6 +238,22 @@ class QuestPanel {
         db.questSettings.update(guildId, { questPanelMessageId: message.id });
         console.log(`[QuestPanel] Adopted existing pinned Quest Board ${message.id} in guild ${guildId}`);
       }
+    }
+
+    // v6.17: delete any duplicate board messages in this channel (the
+    // live server had a stale Aug 9 board saying "Next Daily Reset:
+    // 4 months ago" under the pinned one). Keeps the board resolved
+    // above; only bot-authored messages with the exact board title
+    // are ever deleted — never user messages.
+    try {
+      const { deleteDuplicateBoards } = require('../../../utils/panelAdopt');
+      const cleanup = await deleteDuplicateBoards(channel, client, '⚔️ Server Quest Board', message ? message.id : null);
+      if (!message && cleanup.kept) {
+        message = cleanup.kept;
+        db.questSettings.update(guildId, { questPanelMessageId: message.id });
+      }
+    } catch (e) {
+      console.warn(`[QuestPanel] Duplicate-board cleanup failed for guild ${guildId}:`, e.message);
     }
 
     try {

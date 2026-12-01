@@ -243,6 +243,11 @@ class QuestGenerator {
           if (questPanel) {
             if (!isFirstGeneration) {
               await questPanel.sendLogEmbed(guildId, `${rType} Reset`, { questCount: countToGenerate });
+              // v6.17: user-facing announcement in #quest on a real
+              // rotation only — the silent first seed stays silent.
+              if (typeof questPanel.sendQuestAnnouncement === 'function') {
+                await questPanel.sendQuestAnnouncement(guildId, rType);
+              }
             }
             await questPanel.sendOrUpdatePanel(guildId);
           }

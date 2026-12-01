@@ -95,15 +95,20 @@ const ROLE_PICK_ENTRIES = [
   { emoji: '🔫', roleName: '🔫 Valorant', group: 'Games' },
   { emoji: '🎯', roleName: '🎯 PUBG Mobile', group: 'Games' },
   { emoji: '🌍', roleName: '🌍 Other', group: 'Games' },
-  // MLBB roles (🎯 and ⚔️ already taken — MM uses 🏹, EXP uses 🗡️)
-  { emoji: '🛡️', roleName: '🛡️ Tank', group: 'MLBB Roles' },
-  { emoji: '✨', roleName: '✨ Mage', group: 'MLBB Roles' },
-  { emoji: '🏹', roleName: '🎯 MM', group: 'MLBB Roles' },
-  { emoji: '🌲', roleName: '🌲 Hyper', group: 'MLBB Roles' },
-  { emoji: '❤️', roleName: '❤️ Support', group: 'MLBB Roles' },
-  { emoji: '🪝', roleName: '🪝 Roam', group: 'MLBB Roles' },
-  { emoji: '⭐', roleName: '⭐ Fill', group: 'MLBB Roles' },
-  { emoji: '🗡️', roleName: '⚔️ EXP', group: 'MLBB Roles' },
+  // MLBB roles (🎯 and ⚔️ already taken — MM uses 🏹, EXP uses 🗡️).
+  // `label` is the human-readable lane name shown on the panel line.
+  // v6.17: the line used to be `${emoji} — ${roleName}`, and the role
+  // name itself starts with ITS emoji ("🎯 MM"), so members saw a
+  // confusing second emoji ("🏹 — 🎯"). Lines now show ONLY the
+  // reaction emoji, the plain role name and the label.
+  { emoji: '🛡️', roleName: '🛡️ Tank', group: 'MLBB Roles', label: 'Tank' },
+  { emoji: '✨', roleName: '✨ Mage', group: 'MLBB Roles', label: 'Mage' },
+  { emoji: '🏹', roleName: '🎯 MM', group: 'MLBB Roles', label: 'Marksman' },
+  { emoji: '🌲', roleName: '🌲 Hyper', group: 'MLBB Roles', label: 'Hyper' },
+  { emoji: '❤️', roleName: '❤️ Support', group: 'MLBB Roles', label: 'Support' },
+  { emoji: '🪝', roleName: '🪝 Roam', group: 'MLBB Roles', label: 'Roam' },
+  { emoji: '⭐', roleName: '⭐ Fill', group: 'MLBB Roles', label: 'Fill' },
+  { emoji: '🗡️', roleName: '⚔️ EXP', group: 'MLBB Roles', label: 'EXP Laner' },
   // Ping roles
   { emoji: '🎉', roleName: '🎉 Giveaway Ping', group: 'Ping Roles' },
   { emoji: '📅', roleName: '📅 Event Ping', group: 'Ping Roles' },
@@ -244,6 +249,19 @@ function isRolePickPanelMessage(message, db) {
 }
 
 /**
+ * Plain role name without its leading emoji, e.g. '🎯 MM' -> 'MM',
+ * '🎮 Mobile Legends' -> 'Mobile Legends'. The panel line shows the
+ * REACTION emoji only — the role name's own emoji is stripped so
+ * members never see two emojis on one line (v6.17).
+ * @param {string} roleName
+ * @returns {string}
+ */
+function plainRoleName(roleName) {
+  if (!roleName || typeof roleName !== 'string') return '';
+  return roleName.replace(/^\S+\s+/, '').trim() || roleName;
+}
+
+/**
  * Build one group's panel embed: its own title, colour and flavour
  * line, one line per role in the group.
  * @param {import('discord.js').Guild} guild
@@ -253,7 +271,10 @@ function isRolePickPanelMessage(message, db) {
 function buildGroupEmbed(guild, groupDef) {
   const lines = ROLE_PICK_ENTRIES
     .filter((e) => e.group === groupDef.group)
-    .map((e) => `${e.emoji} — ${e.roleName}`)
+    .map((e) => {
+      const name = plainRoleName(e.roleName);
+      return e.label ? `${e.emoji} ${name} — ${e.label}` : `${e.emoji} ${name}`;
+    })
     .join('\n');
   return new EmbedBuilder()
     .setColor(groupDef.color)
