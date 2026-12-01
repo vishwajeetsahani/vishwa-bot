@@ -179,6 +179,9 @@ class SqlJsWrapper {
         verify_message_id TEXT DEFAULT NULL,
         role_pick_channel_id TEXT DEFAULT NULL,
         role_pick_message_id TEXT DEFAULT NULL,
+        role_pick_message_id_games TEXT DEFAULT NULL,
+        role_pick_message_id_mlbb TEXT DEFAULT NULL,
+        role_pick_message_id_pings TEXT DEFAULT NULL,
         verification_enabled BOOLEAN DEFAULT 1,
         badwords_enabled BOOLEAN DEFAULT 1,
         economy_activity_channel_id TEXT DEFAULT NULL,
@@ -993,6 +996,15 @@ class SqlJsWrapper {
       this.db.exec('ALTER TABLE guild_configs ADD COLUMN role_pick_message_id TEXT DEFAULT NULL');
     } catch (e) {}
     try {
+      this.db.exec('ALTER TABLE guild_configs ADD COLUMN role_pick_message_id_games TEXT DEFAULT NULL');
+    } catch (e) {}
+    try {
+      this.db.exec('ALTER TABLE guild_configs ADD COLUMN role_pick_message_id_mlbb TEXT DEFAULT NULL');
+    } catch (e) {}
+    try {
+      this.db.exec('ALTER TABLE guild_configs ADD COLUMN role_pick_message_id_pings TEXT DEFAULT NULL');
+    } catch (e) {}
+    try {
       this.db.exec('ALTER TABLE guild_configs ADD COLUMN level_channel_id TEXT DEFAULT NULL');
     } catch (e) {}
     try {
@@ -1357,6 +1369,9 @@ class GuildConfigRepository {
     this.updateVerifyMessage = db.prepare('UPDATE guild_configs SET verify_message_id = ? WHERE guild_id = ?');
     this.updateRolePickChannel = db.prepare('UPDATE guild_configs SET role_pick_channel_id = ? WHERE guild_id = ?');
     this.updateRolePickMessage = db.prepare('UPDATE guild_configs SET role_pick_message_id = ? WHERE guild_id = ?');
+    this.updateRolePickMessageGames = db.prepare('UPDATE guild_configs SET role_pick_message_id_games = ? WHERE guild_id = ?');
+    this.updateRolePickMessageMlbb = db.prepare('UPDATE guild_configs SET role_pick_message_id_mlbb = ? WHERE guild_id = ?');
+    this.updateRolePickMessagePings = db.prepare('UPDATE guild_configs SET role_pick_message_id_pings = ? WHERE guild_id = ?');
     this.updateVerificationEnabled = db.prepare('UPDATE guild_configs SET verification_enabled = ? WHERE guild_id = ?');
     this.updateBadwordsEnabled = db.prepare('UPDATE guild_configs SET badwords_enabled = ? WHERE guild_id = ?');
     this.updateAutoDeleteEnabled = db.prepare('UPDATE guild_configs SET auto_delete_enabled = ? WHERE guild_id = ?');
@@ -1418,6 +1433,9 @@ class GuildConfigRepository {
       if (updates.verifyMessageId !== undefined) totalChanges += (this.updateVerifyMessage.run(updates.verifyMessageId, guildId)?.changes || 0);
       if (updates.rolePickChannel !== undefined) totalChanges += (this.updateRolePickChannel.run(updates.rolePickChannel, guildId)?.changes || 0);
       if (updates.rolePickMessageId !== undefined) totalChanges += (this.updateRolePickMessage.run(updates.rolePickMessageId, guildId)?.changes || 0);
+      if (updates.rolePickMessageGames !== undefined) totalChanges += (this.updateRolePickMessageGames.run(updates.rolePickMessageGames, guildId)?.changes || 0);
+      if (updates.rolePickMessageMlbb !== undefined) totalChanges += (this.updateRolePickMessageMlbb.run(updates.rolePickMessageMlbb, guildId)?.changes || 0);
+      if (updates.rolePickMessagePings !== undefined) totalChanges += (this.updateRolePickMessagePings.run(updates.rolePickMessagePings, guildId)?.changes || 0);
       if (updates.verificationEnabled !== undefined) totalChanges += (this.updateVerificationEnabled.run(updates.verificationEnabled ? 1 : 0, guildId)?.changes || 0);
       if (updates.badwordsEnabled !== undefined) totalChanges += (this.updateBadwordsEnabled.run(updates.badwordsEnabled ? 1 : 0, guildId)?.changes || 0);
       if (updates.autoDeleteEnabled !== undefined) totalChanges += (this.updateAutoDeleteEnabled.run(updates.autoDeleteEnabled ? 1 : 0, guildId)?.changes || 0);
@@ -1489,6 +1507,9 @@ class GuildConfigRepository {
       verifyMessageId: row.verify_message_id,
       rolePickChannel: row.role_pick_channel_id,
       rolePickMessageId: row.role_pick_message_id,
+      rolePickMessageGames: row.role_pick_message_id_games,
+      rolePickMessageMlbb: row.role_pick_message_id_mlbb,
+      rolePickMessagePings: row.role_pick_message_id_pings,
       verificationEnabled: row.verification_enabled === undefined ? true : !!row.verification_enabled,
       badwordsEnabled: row.badwords_enabled === undefined ? true : !!row.badwords_enabled,
       autoDeleteEnabled: !!row.auto_delete_enabled,

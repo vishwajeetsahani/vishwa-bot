@@ -174,9 +174,10 @@ async function runStartupSync(client) {
       console.error(`[StartupSync] Level-perk ladder seed failed for guild ${guildId}:`, err.message);
     }
 
-    // 11. Role-pick panel (v6.13): one #role-pick channel with one
-    //     reaction-role panel (19 pickable roles). Creates the channel
-    //     if missing, adopts the panel in place, never duplicates.
+    // 11. Role-pick panels (v6.14): one #role-pick channel with THREE
+    //     reaction-role panels (Games / MLBB Roles / Ping Roles).
+    //     Creates the channel if missing, adopts the panels in place,
+    //     never duplicates; deletes the old v6.13 combined panel.
     try {
       const { ensureRolePickPanel } = require('./reactionRoles');
       await ensureRolePickPanel(client, guild);

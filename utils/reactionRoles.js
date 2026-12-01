@@ -1,10 +1,13 @@
 /**
  * reactionRoles.js
  * -----------------------------------------------------------------------
- * Single role-picking channel (Vishwa Bot v6.13).
+ * Single role-picking channel (Vishwa Bot v6.14).
  *
- * ONE channel (#role-pick) with ONE panel message. Members react with
- * an emoji to get a role, remove their reaction to lose it again.
+ * ONE channel (#role-pick) with THREE panel messages — one per group
+ * (🎮 Games, ⚔️ MLBB Roles, 🔔 Ping Roles). Each message has its own
+ * embed (own title, colour and flavour line) and only its own group's
+ * reactions. Members react with an emoji to get a role, remove their
+ * reaction to lose it again.
  *
  * The 19 pickable roles already exist live in the server (games, MLBB
  * roles, ping roles). Roles are resolved BY NAME at runtime with the
@@ -26,9 +29,11 @@
  * if missing (COMMUNITY category when one exists by name, otherwise
  * no category), with @everyone View DENY + Member 👥 View ALLOW —
  * the same lockdown pattern as the other member channels, so new
- * joiners must verify first. The panel message is adopted/edited in
- * place on startup, never duplicated (same pattern as the verify
- * panel and the Shop/Quest boards).
+ * joiners must verify first. The three panel messages are adopted/
+ * edited in place on startup, never duplicated (same pattern as the
+ * verify panel and the Shop/Quest boards). The old v6.13 single
+ * combined panel ("🎭 Pick Your Roles") is deleted on startup when
+ * found, so members never see two panels.
  * -----------------------------------------------------------------------
  */
 
@@ -37,7 +42,40 @@ const { findChannelByName, normalizeChannelName } = require('./channelLock');
 const { adoptPinnedBoard } = require('./panelAdopt');
 
 const ROLE_PICK_CHANNEL_NAME = 'role-pick';
-const ROLE_PICK_EMBED_TITLE = '🎭 Pick Your Roles';
+/** Title of the old v6.13 combined panel — only used to find & delete it. */
+const LEGACY_ROLE_PICK_EMBED_TITLE = '🎭 Pick Your Roles';
+
+/**
+ * The three panel groups. Each gets its OWN panel message with its
+ * own title, colour and flavour line. `configField` is the
+ * guild_configs field holding that panel's message ID.
+ */
+const ROLE_PICK_GROUPS = [
+  {
+    key: 'games',
+    group: 'Games',
+    title: '🎮 Pick Your Games',
+    color: 0x3498DB,
+    flavour: 'What do you play? Show it off! 🎮',
+    configField: 'rolePickMessageGames',
+  },
+  {
+    key: 'mlbb',
+    group: 'MLBB Roles',
+    title: '⚔️ Pick Your MLBB Role',
+    color: 0xF1C40F,
+    flavour: "What's your role on the battlefield? Pick your lane! ⚔️",
+    configField: 'rolePickMessageMlbb',
+  },
+  {
+    key: 'pings',
+    group: 'Ping Roles',
+    title: '🔔 Pick Your Pings',
+    color: 0x9B59B6,
+    flavour: 'Never miss a drop! Pick what you want to be pinged for. 🔔',
+    configField: 'rolePickMessagePings',
+  },
+];
 
 /**
  * Pickable roles: emoji (unique) -> Discord role name (exact, as
@@ -152,9 +190,12 @@ function isGrantableRole(role) {
 }
 
 /**
- * Is this message the role-pick panel? Stored message ID wins; after
- * a DB wipe the stored ID is gone, so fall back to: in the role-pick
- * channel, authored by the bot, embed title matches.
+ * Is this message one of the three role-pick panels? A stored message
+ * ID wins; after a DB wipe the stored IDs are gone, so fall back to:
+ * in the role-pick channel, authored by the bot, embed title matches
+ * one of the three group titles. The old v6.13 combined panel is
+ * NOT a panel anymore (it gets deleted on startup) — reactions on
+ * it are ignored.
  * @param {import('discord.js').Message} message
  * @param {object} db
  * @returns {boolean}
@@ -163,43 +204,46 @@ function isRolePickPanelMessage(message, db) {
   if (!message || !message.guild) return false;
   try {
     const config = db && db.configs ? db.configs.get(message.guild.id) : null;
-    if (config && config.rolePickMessageId && message.id === config.rolePickMessageId) return true;
+    if (config) {
+      for (const groupDef of ROLE_PICK_GROUPS) {
+        if (config[groupDef.configField] && message.id === config[groupDef.configField]) return true;
+      }
+    }
   } catch (e) { /* fall through to the structural check */ }
   try {
     if (message.author && message.author.bot === false) return false;
     const channel = message.channel;
     if (!channel || normalizeChannelName(channel.name || '') !== ROLE_PICK_CHANNEL_NAME) return false;
     const emb = message.embeds && message.embeds[0];
-    return !!emb && !!emb.title && String(emb.title).includes(ROLE_PICK_EMBED_TITLE);
+    if (!emb || !emb.title) return false;
+    return ROLE_PICK_GROUPS.some((g) => String(emb.title).includes(g.title));
   } catch (e) {
     return false;
   }
 }
 
 /**
- * Build the panel embed: one field per group, one line per role.
+ * Build one group's panel embed: its own title, colour and flavour
+ * line, one line per role in the group.
  * @param {import('discord.js').Guild} guild
+ * @param {object} groupDef one entry of ROLE_PICK_GROUPS
  * @returns {import('discord.js').EmbedBuilder}
  */
-function buildPanelEmbed(guild) {
-  const embed = new EmbedBuilder()
-    .setColor(0x5865F2)
-    .setTitle(ROLE_PICK_EMBED_TITLE)
+function buildGroupEmbed(guild, groupDef) {
+  const lines = ROLE_PICK_ENTRIES
+    .filter((e) => e.group === groupDef.group)
+    .map((e) => `${e.emoji} — ${e.roleName}`)
+    .join('\n');
+  return new EmbedBuilder()
+    .setColor(groupDef.color)
+    .setTitle(groupDef.title)
     .setDescription(
-      `Pick your roles in **${guild ? guild.name : 'the server'}**! 🎭\n\n` +
+      `${groupDef.flavour}\n\n` +
       `React with an emoji to **get** a role — remove your reaction to **lose** it again.`
     )
-    .setFooter({ text: 'Vyntrix Plays MLBB • Role Pick • Vishwa Bot' })
+    .addFields({ name: `${groupDef.group} ✨`, value: lines || '—', inline: false })
+    .setFooter({ text: 'Vyntrix Plays MLBB • Role Pick • React to get a role • React again to remove it' })
     .setTimestamp();
-
-  for (const group of ['Games', 'MLBB Roles', 'Ping Roles']) {
-    const lines = ROLE_PICK_ENTRIES
-      .filter((e) => e.group === group)
-      .map((e) => `${e.emoji} — ${e.roleName}`)
-      .join('\n');
-    embed.addFields({ name: `**${group}**`, value: lines || '—', inline: false });
-  }
-  return embed;
 }
 
 /**
@@ -264,40 +308,81 @@ async function ensureRolePickChannel(client, guild) {
 }
 
 /**
- * Find (or create) the persistent role-pick panel message in
+ * Delete the old v6.13 combined panel ("🎭 Pick Your Roles") when it
+ * still exists, so members never see two panels. Found by the stored
+ * legacy ID, and — after a DB wipe — by its title among the pinned /
+ * recent messages. ONLY the legacy panel is ever deleted: the message
+ * must carry the legacy title, and must not be one of the three new
+ * panel messages. The legacy config field is cleared afterwards.
+ * @param {import('discord.js').TextChannel} channel
+ * @param {import('discord.js').Client} client
+ * @param {object} db
+ * @param {string} guildId
+ */
+async function deleteLegacyPanel(channel, client, db, guildId) {
+  const idsToDelete = new Set();
+  let config = null;
+  try {
+    config = db.configs.get(guildId);
+  } catch (e) { config = null; }
+  if (config && config.rolePickMessageId) idsToDelete.add(config.rolePickMessageId);
+  try {
+    const found = await adoptPinnedBoard(channel, client, LEGACY_ROLE_PICK_EMBED_TITLE);
+    if (found) idsToDelete.add(found.id);
+  } catch (e) { /* title fallback is best-effort */ }
+  if (config) {
+    for (const groupDef of ROLE_PICK_GROUPS) {
+      if (config[groupDef.configField]) idsToDelete.delete(config[groupDef.configField]);
+    }
+  }
+  for (const id of idsToDelete) {
+    try {
+      const msg = await channel.messages.fetch(id).catch(() => null);
+      if (!msg) continue;
+      const emb = msg.embeds && msg.embeds[0];
+      if (!emb || !emb.title || !String(emb.title).includes(LEGACY_ROLE_PICK_EMBED_TITLE)) continue;
+      await msg.delete().catch(() => null);
+      console.log(`[ReactionRoles] Deleted legacy combined role-pick panel ${id}.`);
+    } catch (e) { /* deleting the legacy panel is best-effort */ }
+  }
+  try {
+    if (config && config.rolePickMessageId) db.configs.update(guildId, { rolePickMessageId: null });
+  } catch (e) { /* clearing the legacy field is best-effort */ }
+}
+
+/**
+ * Find (or create) ONE group's persistent panel message in
  * #role-pick. Never posts a duplicate: reuses the stored message ID,
- * else adopts an existing pinned/recent panel, else sends a new one
- * and pins it. Then makes sure all 19 reactions are on the message
- * (only the missing ones are added).
+ * else adopts an existing pinned/recent panel with this group's
+ * title, else sends a new one and pins it. Then makes sure only
+ * this group's reactions are on the message (only the missing ones
+ * are added).
  * @param {import('discord.js').Client} client
  * @param {import('discord.js').Guild} guild
+ * @param {import('discord.js').TextChannel} channel
+ * @param {object} db
+ * @param {object} groupDef one entry of ROLE_PICK_GROUPS
  * @returns {Promise<import('discord.js').Message|null>}
  */
-async function ensureRolePickPanel(client, guild) {
-  if (!client || !guild) return null;
-  const db = getDb();
-  const channel = await ensureRolePickChannel(client, guild);
-  if (!channel) {
-    console.warn(`[ReactionRoles] No #${ROLE_PICK_CHANNEL_NAME} channel in "${guild.name}" — panel skipped.`);
-    return null;
-  }
-
+async function ensureGroupPanel(client, guild, channel, db, groupDef) {
   let message = null;
   try {
     const config = db.configs.get(guild.id);
-    if (config && config.rolePickMessageId) {
-      message = await channel.messages.fetch(config.rolePickMessageId).catch(() => null);
+    const storedId = config ? config[groupDef.configField] : null;
+    if (storedId) {
+      message = await channel.messages.fetch(storedId).catch(() => null);
     }
   } catch (e) { /* fall through to adoption */ }
 
   if (!message) {
-    message = await adoptPinnedBoard(channel, client, ROLE_PICK_EMBED_TITLE);
+    message = await adoptPinnedBoard(channel, client, groupDef.title);
     if (message) {
-      console.log(`[ReactionRoles] Adopted existing role-pick panel ${message.id} in #${channel.name} (${guild.name}).`);
+      console.log(`[ReactionRoles] Adopted existing ${groupDef.group} panel ${message.id} in #${channel.name} (${guild.name}).`);
     }
   }
 
-  const embed = buildPanelEmbed(guild);
+  const embed = buildGroupEmbed(guild, groupDef);
+  const groupEntries = ROLE_PICK_ENTRIES.filter((e) => e.group === groupDef.group);
 
   try {
     if (message) {
@@ -309,11 +394,11 @@ async function ensureRolePickPanel(client, guild) {
       }
     }
     try {
-      db.configs.update(guild.id, { rolePickChannel: channel.id, rolePickMessageId: message.id });
+      db.configs.update(guild.id, { rolePickChannel: channel.id, [groupDef.configField]: message.id });
     } catch (e) { /* persisting the panel ID is best-effort */ }
 
-    // Make sure every pickable emoji is on the panel (add only the
-    // missing ones, so a reboot does not re-react 19 times).
+    // Make sure every emoji of THIS group is on the panel (add only
+    // the missing ones, so a reboot does not re-react each time).
     try {
       const present = new Set();
       if (message.reactions && message.reactions.cache) {
@@ -324,7 +409,7 @@ async function ensureRolePickPanel(client, guild) {
           if (r && r.emoji && r.emoji.name) present.add(r.emoji.name);
         }
       }
-      for (const entry of ROLE_PICK_ENTRIES) {
+      for (const entry of groupEntries) {
         if (present.has(entry.emoji)) continue;
         await message.react(entry.emoji).catch(() => null);
       }
@@ -332,9 +417,38 @@ async function ensureRolePickPanel(client, guild) {
 
     return message;
   } catch (err) {
-    console.error(`[ReactionRoles] Failed to send/edit role-pick panel in guild ${guild.id}:`, err.message);
+    console.error(`[ReactionRoles] Failed to send/edit ${groupDef.group} panel in guild ${guild.id}:`, err.message);
     return null;
   }
+}
+
+/**
+ * Find (or create) the three persistent role-pick panel messages in
+ * #role-pick — Games, then MLBB Roles, then Ping Roles, in that
+ * order. Deletes the old v6.13 combined panel first. Never posts a
+ * duplicate: each panel is reused by stored message ID, else adopted
+ * by title, else sent once and pinned.
+ * @param {import('discord.js').Client} client
+ * @param {import('discord.js').Guild} guild
+ * @returns {Promise<import('discord.js').Message[]>} the three panel messages
+ */
+async function ensureRolePickPanel(client, guild) {
+  if (!client || !guild) return [];
+  const db = getDb();
+  const channel = await ensureRolePickChannel(client, guild);
+  if (!channel) {
+    console.warn(`[ReactionRoles] No #${ROLE_PICK_CHANNEL_NAME} channel in "${guild.name}" — panels skipped.`);
+    return [];
+  }
+
+  await deleteLegacyPanel(channel, client, db, guild.id);
+
+  const messages = [];
+  for (const groupDef of ROLE_PICK_GROUPS) {
+    const message = await ensureGroupPanel(client, guild, channel, db, groupDef);
+    if (message) messages.push(message);
+  }
+  return messages;
 }
 
 /**
@@ -364,6 +478,14 @@ async function handleReactionRole(reaction, user, action) {
   if (!emojiName) return 'ignored';
   const entry = EMOJI_TO_ENTRY.get(emojiName);
   if (!entry) return 'ignored'; // emoji not on the panel
+
+  // The emoji must be reacted on ITS OWN group's panel message — a
+  // Games emoji on the MLBB Roles message does nothing.
+  const groupDef = ROLE_PICK_GROUPS.find((g) => g.group === entry.group);
+  const panelEmb = message.embeds && message.embeds[0];
+  if (!groupDef || !panelEmb || !panelEmb.title || !String(panelEmb.title).includes(groupDef.title)) {
+    return 'ignored';
+  }
 
   const role = findRoleByName(guild, entry.roleName);
   if (!role) {
@@ -415,15 +537,18 @@ async function handleReactionRemove(reaction, user) {
 
 module.exports = {
   ROLE_PICK_CHANNEL_NAME,
-  ROLE_PICK_EMBED_TITLE,
+  LEGACY_ROLE_PICK_EMBED_TITLE,
+  ROLE_PICK_GROUPS,
   ROLE_PICK_ENTRIES,
   GUARDED_ROLE_NAMES,
   normalizeRoleName,
   findRoleByName,
   isGrantableRole,
   isRolePickPanelMessage,
-  buildPanelEmbed,
+  buildGroupEmbed,
   ensureRolePickChannel,
+  ensureGroupPanel,
+  deleteLegacyPanel,
   ensureRolePickPanel,
   handleReactionAdd,
   handleReactionRemove,
