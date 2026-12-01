@@ -23,7 +23,9 @@
  *   3. Refresh the Quest Board in place (adopts the pinned board,
  *      live-computed next reset — never a past date).
  *   4. Update the auto-leaderboard board (creates it if missing).
- *   5. Ensure the 12-channel stat pack exists.
+ *   5. Ensure the single Members stat channel exists (v6.5: the pack
+ *      is now ONE channel only — "Members: N" — the other 11 stats
+ *      were retired and are deleted on boot).
  *   6. (v6.3) Turn anti-link / anti-invite / anti-spam ON.
  *   7. (v6.3) Raise guild verification level to HIGH.
  *   8. (v6.3) Ensure the persistent verify panel exists.
@@ -90,7 +92,8 @@ async function runStartupSync(client) {
       console.error(`[StartupSync] Leaderboard board failed for guild ${guildId}:`, err.message);
     }
 
-    // 5. Stat channels (creates the 12-channel default pack if missing).
+    // 5. Stat channel (v6.5: only the single "Members: N" channel; the
+    //    other 11 stats are retired and deleted on boot if present).
     try {
       const { StatChannelService } = require('../plugins/community/services/StatChannelService');
       if (StatChannelService && typeof StatChannelService.ensureDefaultPack === 'function') {

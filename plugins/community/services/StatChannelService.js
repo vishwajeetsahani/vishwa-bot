@@ -12,27 +12,31 @@
 const db = require('../../../utils/database');
 const { ChannelType, PermissionsBitField } = require('discord.js');
 
-// Default Pack Templates — each stat gets its own distinct icon so the
-// SERVER STATS category reads at a glance. Positions order the channels.
+// Default Pack Templates — v6.5: the user wants ONLY the total member
+// count ("Members: N"). The other 11 stats (Humans, Bots, Online,
+// Joined Today/Week/Month, Boosters, Boost Level, Highest Level,
+// Active This Week, Level-Ups Today) are RETIRED — see RETIRED_STAT_TYPES
+// below; reconcileStatPack deletes the bot-made channels for them.
 const DEFAULT_PACK_TEMPLATES = [
-  { statType: 'members', nameTemplate: '👥 Members: {members}', channelType: 'GUILD_VOICE', position: 0 },
-  { statType: 'humans', nameTemplate: '👤 Humans: {humans}', channelType: 'GUILD_VOICE', position: 1 },
-  { statType: 'bots', nameTemplate: '🤖 Bots: {bots}', channelType: 'GUILD_VOICE', position: 2 },
-  { statType: 'online', nameTemplate: '🟢 Online: {online}', channelType: 'GUILD_VOICE', position: 3 },
-  { statType: 'joins_today', nameTemplate: '📆 Joined Today: {joins_today}', channelType: 'GUILD_VOICE', position: 4 },
-  { statType: 'joins_week', nameTemplate: '🗓️ Joined This Week: {joins_week}', channelType: 'GUILD_VOICE', position: 5 },
-  { statType: 'joins_month', nameTemplate: '📅 Joined This Month: {joins_month}', channelType: 'GUILD_VOICE', position: 6 },
-  { statType: 'boosters', nameTemplate: '💎 Boosters: {boost_count}', channelType: 'GUILD_VOICE', position: 7 },
-  { statType: 'boost_level', nameTemplate: '🚀 Boost Level: {boost_level}', channelType: 'GUILD_VOICE', position: 8 },
-  { statType: 'highest_level', nameTemplate: '⭐ Highest Level: {highest_level}', channelType: 'GUILD_VOICE', position: 9 },
-  { statType: 'active_users', nameTemplate: '🔥 Active This Week: {active_users}', channelType: 'GUILD_VOICE', position: 10 },
-  { statType: 'level_ups_today', nameTemplate: '🎉 Level-Ups Today: {level_ups_today}', channelType: 'GUILD_VOICE', position: 11 }
+  { statType: 'members', nameTemplate: '👥 Members: {members}', channelType: 'GUILD_VOICE', position: 0 }
+];
+
+// Stat types the bot used to create, now retired (v6.5). Kept only so
+// reconcileStatPack can find and delete the channels already in the live
+// server. Never create channels for these again.
+const RETIRED_STAT_TYPES = [
+  'humans', 'bots', 'online',
+  'joins_today', 'joins_week', 'joins_month',
+  'boosters', 'boost_level', 'highest_level',
+  'active_users', 'level_ups_today'
 ];
 
 // Normalized label for each stat, used to recognise an already-existing
 // stat channel in the guild BY ITS NAME (not by the DB): a stat channel
 // is named "<icon> <Label>: <value>", e.g. "👥 Members: 4" or
 // "📆 Joined Today: 0". The label is the part before the ':'.
+// The retired labels are kept ONLY so the v6.5 cleanup can find and
+// delete the old channels — they are never created again.
 const STAT_TYPE_LABELS = {
   members: 'members',
   humans: 'humans',
@@ -369,6 +373,12 @@ class StatChannelService {
           console.error(`[StatChannelService reconcile] Failed template ${t.statType}:`, err.message);
         }
       }
+      // v6.5: drop DB rows for the retired stats even without a live
+      // guild, so they can never be recreated or renamed by the sweep.
+      for (const r of db.statChannels.list(guildId)) {
+        if (r.statType === 'members') continue;
+        try { db.statChannels.delete(guildId, r.id); } catch (e) { /* best effort */ }
+      }
       return created;
     }
 
@@ -447,6 +457,32 @@ class StatChannelService {
         created.push(item);
       } catch (err) {
         console.error(`[StatChannelService reconcile] Failed template ${t.statType}:`, err.message);
+      }
+    }
+
+    // v6.5 — RETIRED STATS CLEANUP. The user wants ONLY the Members
+    // channel. Delete the bot-made channels for the 11 retired stats
+    // that are still sitting in the live server, and drop their DB rows.
+    // A channel is only deleted when the bot made it: its name matches a
+    // retired stat label AND (it lives in the SERVER STATS category OR a
+    // DB row points at it). A user-made channel — e.g. one named
+    // "Online: 0" outside the SERVER STATS category — is never touched.
+    // #member-stats (text), #welcome and #farewell are text channels, so
+    // they are never matched here anyway (voice only).
+    for (const statType of RETIRED_STAT_TYPES) {
+      const typeRows = rowsByType.get(statType) || [];
+      for (const ch of this.findStatChannelsByType(guild, statType)) {
+        if (!this._isDeletableStatChannel(guild, ch, typeRows)) continue;
+        try {
+          await ch.delete('Vishwa Bot retired stat channel cleanup — only the Members channel is kept');
+          console.log(`[StatChannelService] Deleted retired ${statType} channel ${ch.id} (${ch.name})`);
+          db.statChannels.logAction(guildId, 'RETIRED_REMOVED', { channelId: ch.id, statType, details: `Removed retired stat channel "${ch.name}" (only Members is kept)` });
+        } catch (err) {
+          console.error(`[StatChannelService] Failed to delete retired ${statType} channel ${ch.id}:`, err.message);
+        }
+      }
+      for (const r of typeRows) {
+        try { db.statChannels.delete(guildId, r.id); } catch (e) { /* best effort */ }
       }
     }
 
@@ -580,6 +616,9 @@ class StatChannelService {
 
         for (const item of configs) {
           if (!item.enabled || !item.autoUpdate || !item.channelId) continue;
+          // v6.5: only the current pack (Members) is ever renamed. A
+          // leftover row for a retired stat must not resurrect it.
+          if (!DEFAULT_PACK_TEMPLATES.some(t => t.statType === item.statType)) continue;
 
           const lastUpdatedMs = item.lastUpdatedAt ? new Date(item.lastUpdatedAt).getTime() : 0;
           const intervalMs = (item.refreshInterval || 300) * 1000;
