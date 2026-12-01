@@ -15,7 +15,7 @@ module.exports = {
   /**
    * @param {import('discord.js').Client} client
    */
-  execute(client) {
+  async execute(client) {
     console.log('========================================');
     console.log(`  Vishwa Bot is online!`);
     console.log(`  Logged in as: ${client.user.tag}`);
@@ -75,7 +75,22 @@ module.exports = {
       leaderboardService.startSchedulerWorker(client);
     }
 
-    // Initialize Quest Panels on startup
+    // v6: startup self-heal — seeds the shop, refreshes the Shop and
+    // Quest boards IN PLACE (adopting the pinned boards), creates the
+    // auto-leaderboard message and the stat pack if missing. This is
+    // what actually makes the v5 features appear live after a redeploy:
+    // before v6 none of this ran on boot unless channel IDs were already
+    // configured in the DB (they weren't after the DB was wiped).
+    try {
+      const { runStartupSync } = require('../utils/startupSync');
+      await runStartupSync(client);
+    } catch (err) {
+      console.error('[Ready] Startup sync failed:', err.message);
+    }
+
+    // Initialize Quest Panels on startup (kept for compatibility —
+    // runStartupSync above already refreshed them; this is a no-op
+    // second pass if the board is already up to date).
     const questPanel = container.has('questPanel') ? container.resolve('questPanel') : null;
     if (questPanel) {
       console.log('[QuestPanel] Initializing and updating quest panels for all guilds...');

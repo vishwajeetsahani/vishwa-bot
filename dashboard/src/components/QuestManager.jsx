@@ -42,7 +42,7 @@ export default function QuestManager({ guildId }) {
 
   const [settings, setSettings] = useState({
     autoGeneration: true,
-    dailyQuestCount: 5,
+    dailyQuestCount: 4,
     weeklyQuestCount: 5,
     monthlyQuestCount: 5,
     dailyRewardCoinsMin: 10,
@@ -604,7 +604,7 @@ export default function QuestManager({ guildId }) {
                       min="1"
                       max="10"
                       value={settings.dailyQuestCount}
-                      onChange={(e) => setSettings({ ...settings, dailyQuestCount: parseInt(e.target.value) || 5 })}
+                      onChange={(e) => setSettings({ ...settings, dailyQuestCount: parseInt(e.target.value) || 4 })}
                       className="w-full bg-[#0a0f1d] border border-slate-800 rounded-xl px-3 py-2 text-white"
                     />
                   </div>

@@ -21,6 +21,17 @@ class QuestService {
   constructor() {
     this.objectiveHandlers = new Map();
     this._registerDefaultObjectiveHandlers();
+    // In-memory claim locks, keyed `${guildId}:${userId}:${questId}`.
+    // Abuse fix (v6.1): claimQuest used to check `claimed`, then AWAIT
+    // deliverQuestRewards, then save claimed=true. Two concurrent claims
+    // (double-clicking the claim button, or two claim calls at once) both
+    // passed the check before either saved, and the quest paid out once
+    // per call — 10 concurrent claims paid 10x. The lock is checked
+    // synchronously at entry (before the first await), so a second claim
+    // for the same quest is rejected while the first is still in flight.
+    // The lock is per-process; a bot restart clears it, and the DB
+    // `claimed` flag is still the durable guard for sequential claims.
+    this._claimLocks = new Set();
   }
 
   getDb() {
@@ -332,9 +343,25 @@ class QuestService {
   }
 
   /**
-   * Claim manual quest reward
+   * Claim manual quest reward.
+   * Abuse guard: concurrent claims for the same quest are serialised by
+   * an in-memory lock (see constructor). Without it, 10 concurrent
+   * claims all passed the `claimed` check below and paid out 10x.
    */
   async claimQuest(guildId, userId, questId) {
+    const lockKey = `${guildId}:${userId}:${questId}`;
+    if (this._claimLocks.has(lockKey)) {
+      throw new Error('Quest reward claim is already in progress. Please try again in a moment.');
+    }
+    this._claimLocks.add(lockKey);
+    try {
+      return await this._claimQuestLocked(guildId, userId, questId);
+    } finally {
+      this._claimLocks.delete(lockKey);
+    }
+  }
+
+  async _claimQuestLocked(guildId, userId, questId) {
     const db = this.getDb();
     const quest = this.getQuest(guildId, questId);
     if (!quest) {
@@ -411,9 +438,17 @@ class QuestService {
         if (type === 'coins' || type === 'currency') {
           const amount = parseInt(val) || 0;
           if (amount > 0) {
-            const currEco = db.economy.get(guildId, userId);
-            const currentCoins = currEco ? (currEco.coins || 0) : 0;
-            db.economy.updateCoins(guildId, userId, currentCoins + amount);
+            // Abuse fix (v6.1): credit with a single atomic SQL increment
+            // (`coins = coins + ?`) instead of read-then-write. Two quests
+            // claimed at the same moment used to both read the same balance
+            // and overwrite each other, losing one reward.
+            const before = (db.economy.get(guildId, userId)?.coins || 0);
+            db.sqlite.prepare(
+              'UPDATE economy SET coins = coins + ? WHERE guild_id = ? AND user_id = ?'
+            ).run(amount, guildId, userId);
+            try {
+              db.transactions.create(guildId, userId, amount, before, before + amount, 'QUEST_REWARD', 'QUEST', 'Quest reward');
+            } catch (e) { /* reward is already credited; log must not fail the claim */ }
           }
         } else if (type === 'xp') {
           const amount = parseInt(val) || 0;

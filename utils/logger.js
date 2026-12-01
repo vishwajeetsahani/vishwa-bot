@@ -41,9 +41,27 @@ const COLORS = {
 async function sendLog(guild, { type = 'info', title, description, fields, user }) {
   try {
     const config = getGuildConfig(guild.id);
-    if (!config.logChannel) return; // no log channel configured
+    let channelId = config.logChannel;
+    // v6.3: no log channel configured — fall back to the channel named
+    // 'admin-log' (normalized, so a stylised name still matches) and
+    // persist it, so AutoMod/verify logs actually reach #admin-log
+    // instead of silently vanishing.
+    if (!channelId) {
+      try {
+        const { findChannelByName } = require('./channelLock');
+        const adminLog = findChannelByName(guild, 'admin-log');
+        if (adminLog) {
+          channelId = adminLog.id;
+          try {
+            const db = require('./database');
+            if (db.updateGuildConfig) db.updateGuildConfig(guild.id, { logChannel: channelId });
+          } catch (e) { /* persisting the log channel is best-effort */ }
+        }
+      } catch (e) { /* fall through — no log channel */ }
+    }
+    if (!channelId) return; // no log channel configured
 
-    const channel = guild.channels.cache.get(config.logChannel);
+    const channel = guild.channels.cache.get(channelId);
     if (!channel || !channel.isTextBased()) return;
 
     // Confirm the bot can actually post here before attempting

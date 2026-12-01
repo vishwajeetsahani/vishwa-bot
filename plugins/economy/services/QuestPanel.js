@@ -25,15 +25,42 @@ class QuestPanel {
     if (!client) return;
 
     const settings = db.questSettings.get(guildId);
-    if (!settings || !settings.questChannelId) {
+    let channelId = settings ? settings.questChannelId : null;
+
+    // v6: if no quest channel is configured, fall back to the guild
+    // config override, then to the channel NAMED 'quest' (normalized —
+    // the live server's channel is stylised, e.g. "⚔️┃𝖖𝖚𝖊𝖘𝖙").
+    // v5 returned early here, so the pinned board was never edited and
+    // stayed on its August text ("Next Daily Reset: 4 months ago").
+    // Persist the resolved ID so later runs use it directly.
+    let guild = client.guilds.cache.get(guildId)
+      || await client.guilds.fetch(guildId).catch(() => null);
+    if (!channelId) {
+      const conf = db.configs.get(guildId);
+      if (conf && conf.questChannel) channelId = conf.questChannel;
+    }
+    if (!channelId && guild) {
+      const { findChannelByName } = require('../../../utils/channelLock');
+      const byName = findChannelByName(guild, 'quest');
+      if (byName) {
+        channelId = byName.id;
+        try { db.questSettings.update(guildId, { questChannelId: channelId }); } catch (e) { /* best effort */ }
+        console.log(`[QuestPanel] Quest channel auto-resolved to #${byName.name} (${channelId}) in guild ${guildId}`);
+      }
+    }
+
+    if (!channelId) {
+      console.warn(`[QuestPanel] No quest channel configured or found for guild ${guildId} — skipping panel.`);
       return;
     }
 
-    const channel = client.channels.cache.get(settings.questChannelId) || 
-      await client.channels.fetch(settings.questChannelId).catch(() => null);
+    const channel = (guild && (guild.channels.cache.get(channelId)
+      || await guild.channels.fetch(channelId).catch(() => null)))
+      || client.channels.cache.get(channelId)
+      || await client.channels.fetch(channelId).catch(() => null);
 
     if (!channel) {
-      console.warn(`[QuestPanel] Configured channel ${settings.questChannelId} not found in cache/fetch for guild ${guildId}`);
+      console.warn(`[QuestPanel] Configured channel ${channelId} not found in cache/fetch for guild ${guildId}`);
       return;
     }
 
@@ -111,6 +138,19 @@ class QuestPanel {
     if (settings.questPanelMessageId) {
       // Try to fetch message
       message = await channel.messages.fetch(settings.questPanelMessageId).catch(() => null);
+    }
+
+    // v6: the stored message ID was lost when the live DB was wiped, so
+    // adopt the pinned board the bot already posted (August 2026) and
+    // EDIT IT IN PLACE (with the live-computed next reset) instead of
+    // posting a duplicate board.
+    if (!message) {
+      const { adoptPinnedBoard } = require('../../../utils/panelAdopt');
+      message = await adoptPinnedBoard(channel, client, 'Server Quest Board');
+      if (message) {
+        db.questSettings.update(guildId, { questPanelMessageId: message.id });
+        console.log(`[QuestPanel] Adopted existing pinned Quest Board ${message.id} in guild ${guildId}`);
+      }
     }
 
     try {

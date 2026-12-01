@@ -1,20 +1,36 @@
 /**
  * messageCreate.js
  * -----------------------------------------------------------------------
- * AutoMod Event Listener for Moderation Plugin (Vishwa Bot v2.0)
+ * AutoMod Event Listener for Moderation Plugin (Vishwa Bot v6.3)
  *
- * Runs AutoMod checks (Anti-Link, Anti-Invite, Anti-Spam) on incoming
- * guild messages. Does not process prefix commands.
+ * Runs AutoMod checks (Anti-Invite, Anti-Link, Bad-Word filter,
+ * Caps/Emoji spam, Anti-Spam) on incoming guild messages. Does not
+ * process prefix commands.
+ *
+ * Defaults (v6.3): anti-link, anti-invite and anti-spam are ON for
+ * every guild (schema DEFAULT 1 + startupSync self-heal), the bad-word
+ * filter is ON, and YouTube links (youtube.com / youtu.be) are
+ * whitelisted. In-channel warnings stay visible for 60 seconds
+ * (previously 5s — nobody could read them).
  * -----------------------------------------------------------------------
  */
 
 const { configs } = require('../../../utils/database');
 const { bypassesAutomod } = require('../../../utils/permissions');
-const { containsDiscordInvite, containsLink } = require('../../../utils/contentFilter');
+const {
+  containsDiscordInvite,
+  containsLink,
+  containsNonWhitelistedLink,
+  isCapsSpam,
+  isEmojiSpam
+} = require('../../../utils/contentFilter');
+const { containsBadWord } = require('../../../utils/badWords');
 const { trackMessage } = require('../../../utils/spamTracker');
 const { ModerationService } = require('../../../utils/moderationService');
 
-const AUTOMOD_WARNING_LIFETIME = 5000;
+// Warnings stay visible for 60s so members actually see the rule
+// (v6.3 — was 5s, which deleted the warning before anyone read it).
+const AUTOMOD_WARNING_LIFETIME = 60000;
 
 module.exports = {
   name: 'messageCreate',
@@ -39,10 +55,26 @@ module.exports = {
       }
 
       // ---------------------------------------------------------------
-      // AUTOMOD: Anti-Link
+      // AUTOMOD: Anti-Link (YouTube whitelisted — see contentFilter.js)
       // ---------------------------------------------------------------
-      if (!isExempt && config.antiLink && containsLink(message.content)) {
-        await handleViolation(message, 'Posting links is not allowed here.', 'link');
+      if (!isExempt && config.antiLink && containsLink(message.content) && containsNonWhitelistedLink(message.content)) {
+        await handleViolation(message, 'Posting links is not allowed here. (YouTube links are allowed.)', 'link');
+        return;
+      }
+
+      // ---------------------------------------------------------------
+      // AUTOMOD: Bad-Word filter (utils/badWords.js, ON by default)
+      // ---------------------------------------------------------------
+      if (!isExempt && config.badwordsEnabled !== false && containsBadWord(message.content)) {
+        await handleViolation(message, 'Please keep the chat clean — that word is not allowed here.', 'badword');
+        return;
+      }
+
+      // ---------------------------------------------------------------
+      // AUTOMOD: Caps / Emoji spam (tied to anti-spam)
+      // ---------------------------------------------------------------
+      if (!isExempt && config.antiSpam && (isCapsSpam(message.content) || isEmojiSpam(message.content))) {
+        await handleViolation(message, 'Please avoid ALL-CAPS messages and emoji spam.', 'spam');
         return;
       }
 
@@ -68,7 +100,8 @@ module.exports = {
 };
 
 /**
- * Deletes message, sends temporary in-channel alert, issues warn record in DB, and log.
+ * Deletes message, sends in-channel alert (visible 60s), issues warn
+ * record in DB, and logs to #admin-log (via logger.js fallback).
  */
 async function handleViolation(message, reason, type) {
   try {

@@ -151,9 +151,9 @@ class SqlJsWrapper {
       CREATE TABLE IF NOT EXISTS guild_configs (
         guild_id TEXT PRIMARY KEY NOT NULL,
         prefix TEXT DEFAULT '!',
-        anti_link BOOLEAN DEFAULT 0,
-        anti_invite BOOLEAN DEFAULT 0,
-        anti_spam BOOLEAN DEFAULT 0,
+        anti_link BOOLEAN DEFAULT 1,
+        anti_invite BOOLEAN DEFAULT 1,
+        anti_spam BOOLEAN DEFAULT 1,
         welcome_channel_id TEXT DEFAULT NULL,
         welcome_message TEXT DEFAULT 'Welcome {user} to **{server}**! We are now at {membercount} members.',
         goodbye_channel_id TEXT DEFAULT NULL,
@@ -175,6 +175,10 @@ class SqlJsWrapper {
         leaderboard_channel_id TEXT DEFAULT NULL,
         daily_channel_id TEXT DEFAULT NULL,
         admin_log_channel_id TEXT DEFAULT NULL,
+        verify_channel_id TEXT DEFAULT NULL,
+        verify_message_id TEXT DEFAULT NULL,
+        verification_enabled BOOLEAN DEFAULT 1,
+        badwords_enabled BOOLEAN DEFAULT 1,
         economy_activity_channel_id TEXT DEFAULT NULL,
         economy_activity_feed_enabled BOOLEAN DEFAULT 1,
         economy_activity_auto_repost BOOLEAN DEFAULT 0,
@@ -757,7 +761,7 @@ class SqlJsWrapper {
       CREATE TABLE IF NOT EXISTS guild_quest_settings (
         guild_id TEXT PRIMARY KEY NOT NULL,
         auto_generation BOOLEAN DEFAULT 1,
-        daily_quest_count INTEGER DEFAULT 5,
+        daily_quest_count INTEGER DEFAULT 4,
         weekly_quest_count INTEGER DEFAULT 5,
         monthly_quest_count INTEGER DEFAULT 5,
         daily_reward_coins_min INTEGER DEFAULT 10,
@@ -1097,6 +1101,26 @@ class SqlJsWrapper {
     try { this.db.exec('ALTER TABLE economy ADD COLUMN monthly_claimed BOOLEAN DEFAULT 0'); } catch (e) {}
     try { this.db.exec('ALTER TABLE economy ADD COLUMN vip_tier INTEGER DEFAULT 0'); } catch (e) {}
 
+    // v6.3: verification gate + bad-word filter columns for old DBs.
+    try { this.db.exec('ALTER TABLE guild_configs ADD COLUMN verify_channel_id TEXT DEFAULT NULL'); } catch (e) {}
+    try { this.db.exec('ALTER TABLE guild_configs ADD COLUMN verify_message_id TEXT DEFAULT NULL'); } catch (e) {}
+    try { this.db.exec('ALTER TABLE guild_configs ADD COLUMN verification_enabled BOOLEAN DEFAULT 1'); } catch (e) {}
+    try { this.db.exec('ALTER TABLE guild_configs ADD COLUMN badwords_enabled BOOLEAN DEFAULT 1'); } catch (e) {}
+    // v6.3: anti-link / anti-invite / anti-spam are ON by default now.
+    // Existing guilds stored the old default 0 — turn them on once, so
+    // the live server (DB wiped on redeploy) is protected without
+    // anyone having to run /antilink etc. by hand.
+    try { this.db.exec('UPDATE guild_configs SET anti_link = 1 WHERE anti_link = 0'); } catch (e) {}
+    try { this.db.exec('UPDATE guild_configs SET anti_invite = 1 WHERE anti_invite = 0'); } catch (e) {}
+    try { this.db.exec('UPDATE guild_configs SET anti_spam = 1 WHERE anti_spam = 0'); } catch (e) {}
+    try { this.db.exec(`CREATE TABLE IF NOT EXISTS verified_members (guild_id TEXT NOT NULL, user_id TEXT NOT NULL, verified_at DATETIME DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (guild_id, user_id))`); } catch (e) {}
+
+    // v6.2: daily quests 5 -> 4. New guilds get the new DEFAULT 4 above;
+    // existing guilds stored the old default 5 — move those to 4 so the
+    // next rotation generates 4. Guilds whose admin deliberately set a
+    // different count (3, 6, ...) are untouched.
+    try { this.db.exec('UPDATE guild_quest_settings SET daily_quest_count = 4 WHERE daily_quest_count = 5'); } catch (e) {}
+
     // v4: quest custom_type (was dropped on insert — custom quests could
     // never complete) + voice session / reaction-log tables for old DBs.
     try { this.db.exec('ALTER TABLE guild_quests ADD COLUMN custom_type TEXT DEFAULT NULL'); } catch (e) {}
@@ -1298,6 +1322,10 @@ class GuildConfigRepository {
     this.updateLeaderboardChannel = db.prepare('UPDATE guild_configs SET leaderboard_channel_id = ? WHERE guild_id = ?');
     this.updateDailyChannel = db.prepare('UPDATE guild_configs SET daily_channel_id = ? WHERE guild_id = ?');
     this.updateAdminLogChannel = db.prepare('UPDATE guild_configs SET admin_log_channel_id = ? WHERE guild_id = ?');
+    this.updateVerifyChannel = db.prepare('UPDATE guild_configs SET verify_channel_id = ? WHERE guild_id = ?');
+    this.updateVerifyMessage = db.prepare('UPDATE guild_configs SET verify_message_id = ? WHERE guild_id = ?');
+    this.updateVerificationEnabled = db.prepare('UPDATE guild_configs SET verification_enabled = ? WHERE guild_id = ?');
+    this.updateBadwordsEnabled = db.prepare('UPDATE guild_configs SET badwords_enabled = ? WHERE guild_id = ?');
     this.updateAutoDeleteEnabled = db.prepare('UPDATE guild_configs SET auto_delete_enabled = ? WHERE guild_id = ?');
     this.updateAutoDeleteDelay = db.prepare('UPDATE guild_configs SET auto_delete_delay = ? WHERE guild_id = ?');
     this.updateEconomyActivityChannel = db.prepare('UPDATE guild_configs SET economy_activity_channel_id = ? WHERE guild_id = ?');
@@ -1353,6 +1381,10 @@ class GuildConfigRepository {
       if (updates.leaderboardChannel !== undefined) totalChanges += (this.updateLeaderboardChannel.run(updates.leaderboardChannel, guildId)?.changes || 0);
       if (updates.dailyChannel !== undefined) totalChanges += (this.updateDailyChannel.run(updates.dailyChannel, guildId)?.changes || 0);
       if (updates.adminLogChannel !== undefined) totalChanges += (this.updateAdminLogChannel.run(updates.adminLogChannel, guildId)?.changes || 0);
+      if (updates.verifyChannel !== undefined) totalChanges += (this.updateVerifyChannel.run(updates.verifyChannel, guildId)?.changes || 0);
+      if (updates.verifyMessageId !== undefined) totalChanges += (this.updateVerifyMessage.run(updates.verifyMessageId, guildId)?.changes || 0);
+      if (updates.verificationEnabled !== undefined) totalChanges += (this.updateVerificationEnabled.run(updates.verificationEnabled ? 1 : 0, guildId)?.changes || 0);
+      if (updates.badwordsEnabled !== undefined) totalChanges += (this.updateBadwordsEnabled.run(updates.badwordsEnabled ? 1 : 0, guildId)?.changes || 0);
       if (updates.autoDeleteEnabled !== undefined) totalChanges += (this.updateAutoDeleteEnabled.run(updates.autoDeleteEnabled ? 1 : 0, guildId)?.changes || 0);
       if (updates.autoDeleteDelay !== undefined) totalChanges += (this.updateAutoDeleteDelay.run(updates.autoDeleteDelay, guildId)?.changes || 0);
       if (updates.economyActivityChannel !== undefined) totalChanges += (this.updateEconomyActivityChannel.run(updates.economyActivityChannel, guildId)?.changes || 0);
@@ -1418,6 +1450,10 @@ class GuildConfigRepository {
       leaderboardChannel: row.leaderboard_channel_id,
       dailyChannel: row.daily_channel_id,
       adminLogChannel: row.admin_log_channel_id,
+      verifyChannel: row.verify_channel_id,
+      verifyMessageId: row.verify_message_id,
+      verificationEnabled: row.verification_enabled === undefined ? true : !!row.verification_enabled,
+      badwordsEnabled: row.badwords_enabled === undefined ? true : !!row.badwords_enabled,
       autoDeleteEnabled: !!row.auto_delete_enabled,
       autoDeleteDelay: row.auto_delete_delay,
       economyActivityChannel: row.economy_activity_channel_id,
@@ -3605,7 +3641,7 @@ class QuestSettingsRepository {
 
     const fieldMap = {
       autoGeneration: ['auto_generation', val => val ? 1 : 0],
-      dailyQuestCount: ['daily_quest_count', val => parseInt(val) || 5],
+      dailyQuestCount: ['daily_quest_count', val => parseInt(val) || 4],
       weeklyQuestCount: ['weekly_quest_count', val => parseInt(val) || 5],
       monthlyQuestCount: ['monthly_quest_count', val => parseInt(val) || 5],
       dailyRewardCoinsMin: ['daily_reward_coins_min', val => parseInt(val) || 10],
@@ -3963,8 +3999,44 @@ class GuildVipSettingsRepository {
       `).run(catId, guildId);
     }
 
+    // v6: the hand-made "VIP" item at 1,000 vy Coin that the live board
+    // showed NEVER granted a tier — only items whose id starts with
+    // 'vip_role_tier_' do (EconomyHubManager checks the id prefix).
+    // Convert it into the real tier-1 item: re-id it to the tier-1 id
+    // (and re-point any inventory / order rows at the old id), so buying
+    // the 1,000-coin VIP now grants +10% like the board promises. The
+    // tier-1 price then becomes 1,000 (not the 2,000 default) so the
+    // seed loop below does not overwrite it back.
+    const tier1Id = `vip_role_tier_1_${guildId}`;
+    let tier1Price = settings.vipPrice;
+    try {
+      const manualVip = this.db.prepare(`
+        SELECT item_id FROM guild_shop_items
+        WHERE guild_id = ? AND LOWER(TRIM(name)) = 'vip' AND price = 1000
+          AND item_id NOT LIKE 'vip_role_tier_%' AND is_hidden = 0
+        LIMIT 1
+      `).get(guildId);
+      if (manualVip) {
+        const oldId = manualVip.item_id;
+        // If a seeded tier-1 row already exists, drop it — the converted
+        // manual item takes its place at 1,000.
+        this.db.prepare('DELETE FROM guild_shop_items WHERE item_id = ? AND guild_id = ?').run(tier1Id, guildId);
+        this.db.prepare(`
+          UPDATE guild_shop_items SET item_id = ?, reward_type = 'vip_role',
+            description = 'Purchase the visual VIP rank for +10% multiplier bonuses on daily, weekly, and monthly claims!',
+            category = 'Roles', icon = '🟢'
+          WHERE item_id = ? AND guild_id = ?
+        `).run(tier1Id, oldId, guildId);
+        for (const table of ['inventory', 'guild_orders']) {
+          try { this.db.prepare(`UPDATE ${table} SET item_id = ? WHERE item_id = ? AND guild_id = ?`).run(tier1Id, oldId, guildId); } catch (e) { /* table/column may not exist */ }
+        }
+        tier1Price = 1000;
+        console.log(`[VipSettings] Converted manual VIP (1,000) item ${oldId} into tier-1 item ${tier1Id} in guild ${guildId}`);
+      }
+    } catch (e) { /* conversion is best-effort; tier seeding below still runs */ }
+
     const tiers = [
-      { id: `vip_role_tier_1_${guildId}`, name: 'VIP', price: settings.vipPrice, roleId: settings.vipRoleId, enabled: settings.vipEnabled, icon: '🟢', desc: 'Purchase the visual VIP rank for +10% multiplier bonuses on daily, weekly, and monthly claims!' },
+      { id: `vip_role_tier_1_${guildId}`, name: 'VIP', price: tier1Price, roleId: settings.vipRoleId, enabled: settings.vipEnabled, icon: '🟢', desc: 'Purchase the visual VIP rank for +10% multiplier bonuses on daily, weekly, and monthly claims!' },
       { id: `vip_role_tier_2_${guildId}`, name: 'VIP+', price: settings.vipPlusPrice, roleId: settings.vipPlusRoleId, enabled: settings.vipPlusEnabled, icon: '🔵', desc: 'Purchase the visual VIP+ rank for +15% multiplier bonuses on daily, weekly, and monthly claims!' },
       { id: `vip_role_tier_3_${guildId}`, name: 'MVP', price: settings.mvpPrice, roleId: settings.mvpRoleId, enabled: settings.mvpEnabled, icon: '🟣', desc: 'Purchase the visual MVP rank for +20% multiplier bonuses and an exclusive MVP profile badge!' },
       { id: `vip_role_tier_4_${guildId}`, name: 'Elite', price: settings.elitePrice, roleId: settings.eliteRoleId, enabled: settings.eliteEnabled, icon: '🟠', desc: 'Purchase the visual Elite rank for +25% multiplier bonuses, an exclusive badge, border, and chat title!' },

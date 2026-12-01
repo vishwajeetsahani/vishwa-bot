@@ -658,7 +658,7 @@ router.post('/settings', authenticateToken, (req, res) => {
 /** Channel-lock defaults (see utils/channelLock.js). */
 const CHANNEL_LOCK_DEFS = [
   { key: 'daily', label: 'Daily', commands: ['/daily'], channelName: 'daily', configKey: 'dailyChannel' },
-  { key: 'shop', label: 'Shop', commands: ['/shop', '/economy', '/marketplace', '/inventory', '/bank'], channelName: 'shop', configKey: 'shopChannel' },
+  { key: 'shop', label: 'Shop', commands: ['/economy', '/marketplace', '/inventory', '/bank'], channelName: 'shop', configKey: 'shopChannel' },
   { key: 'leaderboard', label: 'Leaderboard', commands: ['/leaderboard'], channelName: 'leaderboard', configKey: 'leaderboardChannel' },
   { key: 'quest', label: 'Quests', commands: ['/quests'], channelName: 'quest', configKey: 'questChannel' }
 ];

@@ -87,15 +87,26 @@ class QuestGenerator {
       if (now.getUTCHours() < resetHour && day === 1) {
         start.setUTCDate(start.getUTCDate() - 7);
       }
-      // Next Monday
-      next.setUTCDate(start.getUTCDate() + 7);
+      // Next Monday: 7 days after the Monday `start` lands on.
+      // v6.2 FIX: the old code did next.setUTCDate(start.getUTCDate() + 7),
+      // which pastes start's day-of-month number onto `next` (a copy of
+      // `now`, i.e. a different month at month boundaries). E.g. week
+      // starting Mon 30 Nov -> setUTCDate(37) on a December date ->
+      // 2027-01-06 instead of 2026-12-07. Add 7 days to `next` itself.
+      next.setTime(start.getTime());
+      next.setUTCDate(next.getUTCDate() + 7);
     } else if (type === 'Monthly') {
       start.setUTCDate(1);
       if (now.getUTCHours() < resetHour && now.getUTCDate() === 1) {
         start.setUTCMonth(start.getUTCMonth() - 1);
       }
-      next.setUTCMonth(start.getUTCMonth() + 1);
+      // v6.2 FIX (same class as the weekly bug): the old code did
+      // next.setUTCMonth(start.getUTCMonth() + 1) while `next` still held
+      // `now`'s day (29-31) — e.g. Jan 31 -> Feb 31 rolls to Mar 3, then
+      // setUTCDate(1) -> Mar 1 instead of Feb 1. Pin the day to the 1st
+      // first, then move the month.
       next.setUTCDate(1);
+      next.setUTCMonth(start.getUTCMonth() + 1);
     }
 
     return {

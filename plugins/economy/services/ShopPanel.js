@@ -32,13 +32,40 @@ class ShopPanel {
       }
     }
 
+    // v6: if no channel is configured anywhere, resolve #shop BY NAME
+    // (normalized — the live server's channel is stylised, e.g.
+    // "🛒┃𝖘𝖍𝖔𝖕"). Without this the panel silently never rendered:
+    // the live board was stuck on its August text because this function
+    // returned early here on every boot. Persist the resolved ID so
+    // later runs use it directly.
+    let guild = null;
+    if (!channelId) {
+      guild = client.guilds.cache.get(guildId)
+        || await client.guilds.fetch(guildId).catch(() => null);
+      if (guild) {
+        const { findChannelByName } = require('../../../utils/channelLock');
+        const byName = findChannelByName(guild, 'shop');
+        if (byName) {
+          channelId = byName.id;
+          try { db.configs.update(guildId, { shopChannel: channelId }); } catch (e) { /* best effort */ }
+          console.log(`[ShopPanel] Shop channel auto-resolved to #${byName.name} (${channelId}) in guild ${guildId}`);
+        }
+      }
+    }
+
     if (!channelId) {
       console.warn(`[ShopPanel] No channel configured for Shop Panel in guild ${guildId}`);
       return;
     }
 
-    const channel = client.channels.cache.get(channelId) || 
-      await client.channels.fetch(channelId).catch(() => null);
+    if (!guild) {
+      guild = client.guilds.cache.get(guildId)
+        || await client.guilds.fetch(guildId).catch(() => null);
+    }
+    const channel = (guild && (guild.channels.cache.get(channelId)
+      || await guild.channels.fetch(channelId).catch(() => null)))
+      || client.channels.cache.get(channelId)
+      || await client.channels.fetch(channelId).catch(() => null);
 
     if (!channel) {
       console.warn(`[ShopPanel] Configured channel ${channelId} not found in guild ${guildId}`);
@@ -120,6 +147,18 @@ class ShopPanel {
     let message = null;
     if (panelRecord && panelRecord.messageId) {
       message = await channel.messages.fetch(panelRecord.messageId).catch(() => null);
+    }
+
+    // v6: the stored message ID was lost when the live DB was wiped, so
+    // adopt the pinned board the bot already posted (July/August 2026)
+    // and EDIT IT IN PLACE instead of posting a duplicate board.
+    if (!message) {
+      const { adoptPinnedBoard } = require('../../../utils/panelAdopt');
+      message = await adoptPinnedBoard(channel, client, 'Server Shop Board');
+      if (message) {
+        db.persistentPanels.set(guildId, 'shop', channelId, message.id, '🟢 Active');
+        console.log(`[ShopPanel] Adopted existing pinned Shop Board ${message.id} in guild ${guildId}`);
+      }
     }
 
     try {

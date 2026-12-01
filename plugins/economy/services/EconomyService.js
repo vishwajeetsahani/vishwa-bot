@@ -157,6 +157,14 @@ class EconomyService {
     if (senderId === receiverId) {
       throw new Error('Cannot transfer to yourself.');
     }
+    // Abuse fix (v6.1): a 0-coin transfer used to succeed — no coins
+    // moved, but it still wrote TRANSFER_OUT/TRANSFER_IN records and
+    // published a tradeComplete event, so a zero "trade" appeared in
+    // feeds. /give already enforces min 1 at the Discord layer; the
+    // service enforces it too so API/dashboard callers can't do it.
+    if (!Number.isInteger(amount) || amount < 1) {
+      throw new Error('Amount must be at least 1 coin.');
+    }
     this._validateAmount(amount);
     this.createAccount(guildId, senderId);
     this.createAccount(guildId, receiverId);
@@ -907,17 +915,22 @@ class EconomyService {
     // VIP progression checks
     const isVipPurchase = itemId.startsWith('vip_role_tier_');
     if (isVipPurchase) {
+      const targetVipTier = parseInt(itemId.replace('vip_role_tier_', ''), 10);
+      const eco = db.economy.get(guildId, userId);
+      const currentVipTier = eco ? eco.vipTier : 0;
       const activeMembership = db.userVipMemberships.get(guildId, userId);
-      if (activeMembership && activeMembership.activeStatus) {
+      // Abuse fix (v6.1): an active membership used to block EVERY further
+      // VIP purchase for 30 days — including upgrading to a higher tier.
+      // A member could never upgrade. Now it only blocks re-buying the
+      // same tier or a lower one (the tier check below enforces that too);
+      // buying a higher tier is an upgrade and replaces the membership.
+      if (activeMembership && activeMembership.activeStatus && targetVipTier <= currentVipTier) {
         const exp = new Date(activeMembership.expirationDate);
         const diffMs = exp.getTime() - Date.now();
         const diffDays = Math.max(0, Math.ceil(diffMs / (1000 * 60 * 60 * 24)));
         throw new Error(`❌ You already have an active VIP membership.\nIt expires in ${diffDays} days.\nYou cannot purchase another VIP membership until it expires.`);
       }
 
-      const targetVipTier = parseInt(itemId.replace('vip_role_tier_', ''), 10);
-      const eco = db.economy.get(guildId, userId);
-      const currentVipTier = eco ? eco.vipTier : 0;
       const vipSettings = db.vipSettings.get(guildId);
 
       const vipTierKeys = {

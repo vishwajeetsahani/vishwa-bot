@@ -260,8 +260,10 @@ class StatChannelService {
         throw new Error(permCheck.reason);
       }
 
-      // Check if Category already exists
-      const existingCategory = guild.channels.cache.find(c => c.type === ChannelType.GuildCategory && c.name.toUpperCase().includes('SERVER STATS'));
+      // Check if Category already exists (name normalized: the live
+      // category is stylised, e.g. "📊┃𝖲𝖤𝖱𝖵𝖤𝖱 𝖲𝖳𝖠𝖳𝖲").
+      const { normalizeChannelName } = require('../../../utils/channelLock');
+      const existingCategory = guild.channels.cache.find(c => c.type === ChannelType.GuildCategory && normalizeChannelName(c.name) === 'server-stats');
       if (existingCategory) {
         categoryId = existingCategory.id;
       } else {
@@ -302,6 +304,27 @@ class StatChannelService {
 
     db.statChannels.logAction(guildId, 'DEFAULT_PACK_CREATED', { details: `Created default statistics pack with ${createdItems.length} channels` });
     return createdItems;
+  }
+
+  /**
+   * v6: make sure the default stat pack exists for a guild, creating it
+   * if the guild has no stat-channel configs at all. The sweep worker
+   * only renames channels that are already configured, so without this
+   * the pack never appeared live — the user had to find a dashboard
+   * button. Called automatically on startup (utils/startupSync.js).
+   * @returns {Promise<number>} number of channels created (0 if already set up)
+   */
+  async ensureDefaultPack(guildId, client) {
+    const existing = db.statChannels.list(guildId);
+    if (existing && existing.length > 0) return 0;
+    try {
+      const created = await this.createDefaultPack(guildId, client);
+      console.log(`[StatChannelService] Auto-created default stat pack (${created.length} channels) for guild ${guildId}`);
+      return created.length;
+    } catch (err) {
+      console.error(`[StatChannelService] Auto-create default pack failed for guild ${guildId}:`, err.message);
+      return 0;
+    }
   }
 
   async updateStatChannel(guildId, id, updates, client) {

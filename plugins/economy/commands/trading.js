@@ -111,6 +111,15 @@ module.exports = {
         time: OFFER_TIMEOUT_MS
       });
 
+      // Abuse fix (v6.1): double-clicking Accept fired the collect handler
+      // twice — both invocations passed the balance/item re-check (they
+      // run before the first one's transfer, at the first await) and the
+      // coins + item moved TWICE. `settled` is claimed synchronously at
+      // collect time, before any await, so a duplicate delivery is a
+      // no-op. It is only set for the target user; a stranger's click
+      // returns before it and never settles the offer.
+      let settled = false;
+
       const disabledRow = new ActionRowBuilder().addComponents(
         new ButtonBuilder().setCustomId('trading_accept').setLabel('✅ Accept').setStyle(ButtonStyle.Success).setDisabled(true),
         new ButtonBuilder().setCustomId('trading_decline').setLabel('❌ Decline').setStyle(ButtonStyle.Danger).setDisabled(true)
@@ -122,6 +131,10 @@ module.exports = {
           await buttonInteraction.reply({ content: `❌ Only ${target} can respond to this trade offer.`, ephemeral: true }).catch(() => null);
           return;
         }
+
+        // Duplicate-delivery guard (see `settled` above).
+        if (settled) return;
+        settled = true;
 
         if (buttonInteraction.customId === 'trading_decline') {
           collector.stop('declined');

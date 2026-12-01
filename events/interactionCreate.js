@@ -70,6 +70,11 @@ module.exports = {
    * @param {import('discord.js').Client} client
    */
   async execute(interaction, client) {
+    // Abuse fix (v6.1): ignore interactions from bot accounts. Discord
+    // normally never delivers a slash command from a bot, but a self-bot
+    // or API caller could — and /daily etc. would happily pay it.
+    if (interaction.user?.bot) return;
+
     // Decore interaction object with private/ephemeral overrides if private
     if (checkIsPrivate(interaction)) {
       const originalReply = interaction.reply;
@@ -102,6 +107,14 @@ module.exports = {
 
     if (interaction.isButton() && interaction.customId) {
       try {
+        // v6.3: verification gate button — "✅ Verify Me" on the
+        // persistent verify panel. Handled here (not via a prefix) so
+        // it works even though it belongs to no slash command.
+        if (interaction.customId === 'verify_member') {
+          const { handleVerifyButton } = require('../utils/verificationService');
+          await handleVerifyButton(interaction, client);
+          return;
+        }
         if (interaction.customId.startsWith('order_')) {
           const economyHubManager = require('../plugins/economy/hub/EconomyHubManager');
           const handled = await economyHubManager.handleOrderButtonInteraction(interaction);

@@ -67,8 +67,15 @@ module.exports = {
 
       // -----------------------------------------------------------------
       // Assign Configured Auto-Role
+      // v6.3: when the verification gate is ON (the default), do NOT
+      // hand out the auto-role on join — the member gets it only by
+      // clicking ✅ Verify (utils/verificationService.js). Giving it
+      // here would let anyone straight into every room without
+      // verifying, defeating the gate.
       // -----------------------------------------------------------------
-      if (config.autoRole) {
+      if (config.verificationEnabled !== false && config.autoRole) {
+        // Verification gate is on: role is granted by the Verify button.
+      } else if (config.autoRole) {
         const role = guild.roles.cache.get(config.autoRole);
         if (role) {
           const botMe = guild.members.me;
