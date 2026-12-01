@@ -13,10 +13,10 @@
  * - Dedupe: the video ID is inserted into `posted_youtube_videos`
  *   BEFORE the embed is sent, so a crash or re-scan can never
  *   duplicate a post.
- * - First run (empty table): seeds the table with the videos already
- *   in the feed WITHOUT posting any of them, so the server is not
- *   spammed with old videos. Only videos published after that seed
- *   get posted.
+ * - First run (empty table): posts the single NEWEST video in the
+ *   feed once, and marks ALL feed videos as seen — so #youtube has
+ *   the latest video right away but the other old videos are never
+ *   posted later. Only videos published after that seed get posted.
  * - A failed fetch or bad XML logs and skips — never crashes, never
  *   posts. A guild with neither a #youtube nor an #updates channel is
  *   skipped (logged), never crashed.
@@ -136,8 +136,50 @@ function findTargetChannel(guild) {
 }
 
 /**
- * One poll: fetch the feed, seed silently on first run, otherwise post
- * each unseen video once (marked BEFORE posting).
+ * Post one video's embed to the target channel of every guild the bot
+ * is in. Returns true when it was posted in at least one guild.
+ * @param {import('discord.js').Client} client
+ * @param {{videoId:string, title:string, url:string, publishedAt:string|null, thumbnail:string|null}} video
+ * @returns {Promise<boolean>}
+ */
+async function postVideoToGuilds(client, video) {
+  const embed = buildVideoEmbed(video);
+  let postedAnywhere = false;
+  for (const [, guild] of client.guilds.cache) {
+    try {
+      const channel = findTargetChannel(guild);
+      if (!channel) {
+        console.warn(`[YouTube] No #youtube or #updates channel in "${guild.name}", skipping video ${video.videoId} there.`);
+        continue;
+      }
+      await channel.send({ embeds: [embed] });
+      postedAnywhere = true;
+    } catch (err) {
+      console.error(`[YouTube] Failed to post video ${video.videoId} in "${guild.name}":`, err.message);
+    }
+  }
+  return postedAnywhere;
+}
+
+/**
+ * Pick the newest video in a feed by published date. Entries with a
+ * missing/unparseable date sort last; the feed itself is newest-first,
+ * so ties keep feed order (stable sort).
+ * @param {Array<{videoId:string, publishedAt:string|null}>} videos
+ * @returns {{videoId:string, publishedAt:string|null}|null}
+ */
+function newestVideo(videos) {
+  if (!videos || videos.length === 0) return null;
+  const ts = (v) => {
+    const t = v.publishedAt ? Date.parse(v.publishedAt) : NaN;
+    return Number.isNaN(t) ? -Infinity : t;
+  };
+  return [...videos].sort((a, b) => ts(b) - ts(a))[0];
+}
+
+/**
+ * One poll: fetch the feed, post the newest video once on first run,
+ * otherwise post each unseen video once (marked BEFORE posting).
  *
  * @param {import('discord.js').Client} client
  * @param {() => Promise<string>} [fetchXmlFn] - injectable fetcher for tests
@@ -165,15 +207,26 @@ async function checkFeed(client, fetchXmlFn) {
     return { posted: 0, seeded: 0, skipped: 0 };
   }
 
-  // First run: the table is empty — seed it silently so the server is
-  // not spammed with the 15 old videos already in the feed. Only
-  // videos published AFTER this seed get posted.
+  // First run: the table is empty — post ONLY the single newest video
+  // once, and mark ALL feed videos as seen so the other old videos are
+  // never posted later. Only videos published AFTER this seed get
+  // posted on later polls.
   const isFirstRun = db.postedYoutubeVideos.count() === 0;
   if (isFirstRun) {
+    const latest = newestVideo(videos);
     for (const video of videos) {
       db.postedYoutubeVideos.mark(video.videoId, video.title, video.publishedAt);
     }
-    console.log(`[YouTube] First run — seeded ${videos.length} existing video(s), posted nothing.`);
+    if (!latest) {
+      console.warn('[YouTube] First run — no newest video found, seeded only.');
+      return { posted: 0, seeded: videos.length, skipped: 0 };
+    }
+    const postedAnywhere = await postVideoToGuilds(client, latest);
+    if (postedAnywhere) {
+      console.log(`[YouTube] First run — posted latest video once ("${latest.title}") and seeded ${videos.length} video(s).`);
+      return { posted: 1, seeded: videos.length, skipped: 0 };
+    }
+    console.warn('[YouTube] First run — latest video could not be posted anywhere, but all videos were seeded.');
     return { posted: 0, seeded: videos.length, skipped: 0 };
   }
 
@@ -189,22 +242,7 @@ async function checkFeed(client, fetchXmlFn) {
     // Mark BEFORE posting: a crash or re-scan can never duplicate it.
     db.postedYoutubeVideos.mark(video.videoId, video.title, video.publishedAt);
 
-    const embed = buildVideoEmbed(video);
-    let postedAnywhere = false;
-    for (const [, guild] of client.guilds.cache) {
-      try {
-        const channel = findTargetChannel(guild);
-        if (!channel) {
-          console.warn(`[YouTube] No #youtube or #updates channel in "${guild.name}", skipping video ${video.videoId} there.`);
-          continue;
-        }
-        await channel.send({ embeds: [embed] });
-        postedAnywhere = true;
-      } catch (err) {
-        console.error(`[YouTube] Failed to post video ${video.videoId} in "${guild.name}":`, err.message);
-      }
-    }
-    if (postedAnywhere) posted += 1;
+    if (await postVideoToGuilds(client, video)) posted += 1;
   }
   if (posted > 0) console.log(`[YouTube] Posted ${posted} new video(s).`);
   return { posted, seeded: 0, skipped };
@@ -213,8 +251,8 @@ async function checkFeed(client, fetchXmlFn) {
 /**
  * Start the 15-minute poller. Safe to call once from ready.js; a second
  * call replaces the timer instead of stacking one. Runs an immediate
- * first check on startup (which seeds silently on first run), then
- * every 15 minutes.
+ * first check on startup (which posts the latest video once on first
+ * run), then every 15 minutes.
  * @param {import('discord.js').Client} client
  */
 function start(client) {
@@ -240,6 +278,8 @@ module.exports = {
   fetchFeedXml,
   buildVideoEmbed,
   findTargetChannel,
+  newestVideo,
+  postVideoToGuilds,
   checkFeed,
   start
 };
