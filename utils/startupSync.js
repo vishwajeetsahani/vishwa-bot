@@ -32,6 +32,8 @@
  *   9. (v6.3) Resolve #admin-log as the log channel if none set.
  *   10. (v6.9) Seed the MLBB-rank level-perk ladder (8 tiers, role +
  *       coins) into xp_level_rewards if missing.
+ *   11. (v6.13) Ensure the single #role-pick reaction-role panel
+ *       (19 pickable roles); creates the channel if missing.
  * Nothing here needs a setup command or a dashboard toggle.
  * -----------------------------------------------------------------------
  */
@@ -170,6 +172,16 @@ async function runStartupSync(client) {
       }
     } catch (err) {
       console.error(`[StartupSync] Level-perk ladder seed failed for guild ${guildId}:`, err.message);
+    }
+
+    // 11. Role-pick panel (v6.13): one #role-pick channel with one
+    //     reaction-role panel (19 pickable roles). Creates the channel
+    //     if missing, adopts the panel in place, never duplicates.
+    try {
+      const { ensureRolePickPanel } = require('./reactionRoles');
+      await ensureRolePickPanel(client, guild);
+    } catch (err) {
+      console.error(`[StartupSync] Role-pick panel failed for guild ${guildId}:`, err.message);
     }
 
     console.log(`[StartupSync] Guild ${guild.name || guildId}: shop seeded, boards refreshed, leaderboard + stat pack checked.`);
