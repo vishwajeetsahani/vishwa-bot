@@ -54,7 +54,11 @@ const ROLE_PICK_GROUPS = [
   {
     key: 'games',
     group: 'Games',
-    title: '🎮 Pick Your Games',
+    title: '🎮 Pick Your Game — Choose Wisely, No Take-Backs 😏',
+    /** Previous title — kept ONLY so the live panels (still carrying
+     *  the old title) are adopted and edited in place on the first
+     *  boot after the rename, instead of posting duplicates. */
+    oldTitle: '🎮 Pick Your Games',
     color: 0x3498DB,
     flavour: 'What do you play? Show it off! 🎮',
     configField: 'rolePickMessageGames',
@@ -62,7 +66,8 @@ const ROLE_PICK_GROUPS = [
   {
     key: 'mlbb',
     group: 'MLBB Roles',
-    title: '⚔️ Pick Your MLBB Role',
+    title: "⚔️ What's Your Role? (Please Don't All Pick MM 🙏)",
+    oldTitle: '⚔️ Pick Your MLBB Role',
     color: 0xF1C40F,
     flavour: "What's your role on the battlefield? Pick your lane! ⚔️",
     configField: 'rolePickMessageMlbb',
@@ -70,7 +75,8 @@ const ROLE_PICK_GROUPS = [
   {
     key: 'pings',
     group: 'Ping Roles',
-    title: '🔔 Pick Your Pings',
+    title: '🔔 Ping Patrol — Get Notified or Cry Later 😭',
+    oldTitle: '🔔 Pick Your Pings',
     color: 0x9B59B6,
     flavour: 'Never miss a drop! Pick what you want to be pinged for. 🔔',
     configField: 'rolePickMessagePings',
@@ -155,6 +161,21 @@ function normalizeRoleName(name) {
 const EMOJI_TO_ENTRY = new Map(ROLE_PICK_ENTRIES.map((e) => [e.emoji, e]));
 
 /**
+ * Does an embed title belong to this group — the current meme title
+ * or the previous title (a panel not yet re-edited on this boot)?
+ * @param {string} embTitle
+ * @param {object} groupDef one entry of ROLE_PICK_GROUPS
+ * @returns {boolean}
+ */
+function groupTitleMatches(embTitle, groupDef) {
+  if (!embTitle || !groupDef) return false;
+  const t = String(embTitle);
+  if (t.includes(groupDef.title)) return true;
+  if (groupDef.oldTitle && t.includes(groupDef.oldTitle)) return true;
+  return false;
+}
+
+/**
  * Find a role in a guild by normalised name.
  * @param {import('discord.js').Guild} guild
  * @param {string} roleName exact role name as listed in ROLE_PICK_ENTRIES
@@ -216,7 +237,7 @@ function isRolePickPanelMessage(message, db) {
     if (!channel || normalizeChannelName(channel.name || '') !== ROLE_PICK_CHANNEL_NAME) return false;
     const emb = message.embeds && message.embeds[0];
     if (!emb || !emb.title) return false;
-    return ROLE_PICK_GROUPS.some((g) => String(emb.title).includes(g.title));
+    return ROLE_PICK_GROUPS.some((g) => groupTitleMatches(emb.title, g));
   } catch (e) {
     return false;
   }
@@ -376,6 +397,12 @@ async function ensureGroupPanel(client, guild, channel, db, groupDef) {
 
   if (!message) {
     message = await adoptPinnedBoard(channel, client, groupDef.title);
+    if (!message && groupDef.oldTitle) {
+      // Live panel still carries the pre-rename title (and the stored
+      // message ID was lost in a DB wipe): adopt it by the old title
+      // and edit it in place below — never post a duplicate.
+      message = await adoptPinnedBoard(channel, client, groupDef.oldTitle);
+    }
     if (message) {
       console.log(`[ReactionRoles] Adopted existing ${groupDef.group} panel ${message.id} in #${channel.name} (${guild.name}).`);
     }
@@ -483,7 +510,7 @@ async function handleReactionRole(reaction, user, action) {
   // Games emoji on the MLBB Roles message does nothing.
   const groupDef = ROLE_PICK_GROUPS.find((g) => g.group === entry.group);
   const panelEmb = message.embeds && message.embeds[0];
-  if (!groupDef || !panelEmb || !panelEmb.title || !String(panelEmb.title).includes(groupDef.title)) {
+  if (!groupDef || !panelEmb || !panelEmb.title || !groupTitleMatches(panelEmb.title, groupDef)) {
     return 'ignored';
   }
 

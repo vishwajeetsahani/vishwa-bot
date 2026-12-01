@@ -13,10 +13,21 @@
  * - Dedupe: the video ID is inserted into `posted_youtube_videos`
  *   BEFORE the embed is sent, so a crash or re-scan can never
  *   duplicate a post.
+ * - Safety net (v6.16): the DB is wiped on every Wispbyte redeploy,
+ *   so the DB alone cannot stop a re-post after a wipe. Before
+ *   posting any video, the notifier ALSO checks the target
+ *   channel's recent message history (last 50 messages) for the
+ *   video ID / watch URL — #youtube itself is the source of truth.
+ *   A video already posted there is skipped (and re-marked in the
+ *   DB). A history-fetch failure falls back to DB-only behaviour:
+ *   it logs a warning and posts normally, never crashes, never
+ *   blocks posting forever.
  * - First run (empty table): posts the single NEWEST video in the
  *   feed once, and marks ALL feed videos as seen — so #youtube has
  *   the latest video right away but the other old videos are never
  *   posted later. Only videos published after that seed get posted.
+ *   The first-run post goes through the same history check: if the
+ *   latest video is already in #youtube, nothing is posted.
  * - A failed fetch or bad XML logs and skips — never crashes, never
  *   posts. A guild with neither a #youtube nor an #updates channel is
  *   skipped (logged), never crashed.
@@ -40,6 +51,7 @@ const FEED_URL = `https://www.youtube.com/feeds/videos.xml?channel_id=${YOUTUBE_
 const POLL_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes
 const FETCH_TIMEOUT_MS = 10 * 1000; // 10 seconds
 const EMBED_COLOR = 0xFF0000; // YouTube red
+const HISTORY_FETCH_LIMIT = 50; // max messages scanned per channel per check
 
 let pollTimer = null;
 
@@ -190,8 +202,92 @@ function findTargetChannel(guild) {
 }
 
 /**
+ * Does one Discord message already contain a video? Checks every place
+ * the notifier's own post carries the video link: the message content,
+ * embed title / URL / description / fields / footer / author, and
+ * link-button URLs. Matches on the bare video ID substring (e.g.
+ * "IS9SYuZqKMI") or the full watch URL — the ID is unique per video,
+ * so a substring hit is a real post of that video, not a coincidence.
+ * Defensive: tolerates real discord.js objects and plain mock data.
+ * @param {object} msg
+ * @param {string} videoId
+ * @returns {boolean}
+ */
+function messageContainsVideoId(msg, videoId) {
+  if (!msg || !videoId) return false;
+  const parts = [];
+  if (typeof msg.content === 'string') parts.push(msg.content);
+  const embeds = msg.embeds || [];
+  for (const embed of embeds) {
+    if (!embed) continue;
+    if (embed.title) parts.push(embed.title);
+    if (embed.url) parts.push(embed.url);
+    if (embed.description) parts.push(embed.description);
+    if (embed.author && embed.author.name) parts.push(embed.author.name);
+    if (embed.footer && embed.footer.text) parts.push(embed.footer.text);
+    if (Array.isArray(embed.fields)) {
+      for (const f of embed.fields) {
+        if (f && f.name) parts.push(f.name);
+        if (f && f.value) parts.push(f.value);
+      }
+    }
+    if (embed.data) {
+      // Raw/embed-data shape (some mocks / API payloads).
+      if (embed.data.title) parts.push(embed.data.title);
+      if (embed.data.url) parts.push(embed.data.url);
+      if (embed.data.description) parts.push(embed.data.description);
+    }
+  }
+  const rows = msg.components || [];
+  for (const row of rows) {
+    const buttons = (row && row.components) || [];
+    for (const btn of buttons) {
+      if (btn && btn.url) parts.push(btn.url);
+      if (btn && btn.data && btn.data.url) parts.push(btn.data.url);
+    }
+  }
+  return parts.some((p) => typeof p === 'string' && p.includes(videoId));
+}
+
+/**
+ * Safety net: is this video already posted in the channel? Fetches the
+ * last HISTORY_FETCH_LIMIT messages and scans them with
+ * messageContainsVideoId.
+ *
+ * Returns true = already posted (skip it), false = not found (safe to
+ * post), null = history could not be read (fetch failed) — the caller
+ * must fall back to DB-only behaviour, i.e. post normally.
+ * Only called when there IS a video to post, never on an empty poll.
+ * @param {import('discord.js').TextChannel} channel
+ * @param {string} videoId
+ * @returns {Promise<boolean|null>}
+ */
+async function videoAlreadyPostedInChannel(channel, videoId) {
+  try {
+    if (!channel || !channel.messages || typeof channel.messages.fetch !== 'function') {
+      console.warn(`[YouTube] Channel "${channel && channel.name}" has no fetchable message history — DB-only dedupe for ${videoId}.`);
+      return null;
+    }
+    const fetched = await channel.messages.fetch({ limit: HISTORY_FETCH_LIMIT });
+    const messages = fetched && typeof fetched.values === 'function' ? [...fetched.values()] : (Array.isArray(fetched) ? fetched : []);
+    for (const msg of messages) {
+      if (messageContainsVideoId(msg, videoId)) return true;
+    }
+    return false;
+  } catch (err) {
+    console.warn(`[YouTube] History check failed for ${videoId} in "#${channel && channel.name}": ${err.message} — falling back to DB-only dedupe.`);
+    return null;
+  }
+}
+
+/**
  * Post one video's embed to the target channel of every guild the bot
  * is in. Returns true when it was posted in at least one guild.
+ * Before posting in a guild, the channel's recent history is checked:
+ * if the video is already there (e.g. the DB was wiped by a redeploy),
+ * it is skipped in that guild and re-marked in the DB so later polls
+ * skip it fast. A history-fetch failure falls back to DB-only
+ * behaviour (post normally).
  * @param {import('discord.js').Client} client
  * @param {{videoId:string, title:string, url:string, publishedAt:string|null, thumbnail:string|null}} video
  * @returns {Promise<boolean>}
@@ -203,6 +299,18 @@ async function postVideoToGuilds(client, video) {
       const channel = findTargetChannel(guild);
       if (!channel) {
         console.warn(`[YouTube] No #youtube or #updates channel in "${guild.name}", skipping video ${video.videoId} there.`);
+        continue;
+      }
+      // Safety net: #youtube itself is the source of truth. A wiped DB
+      // must never cause the same video to be posted twice.
+      const alreadyPosted = await videoAlreadyPostedInChannel(channel, video.videoId);
+      if (alreadyPosted === true) {
+        console.log(`[YouTube] Video ${video.videoId} already posted in "#${channel.name}" in "${guild.name}" — skipping (DB wipe safety net).`);
+        try {
+          db.postedYoutubeVideos.mark(video.videoId, video.title, video.publishedAt);
+        } catch (markErr) {
+          console.warn(`[YouTube] Could not re-mark ${video.videoId} after history skip:`, markErr.message);
+        }
         continue;
       }
       await channel.send(buildVideoMessage(guild, video));
@@ -263,7 +371,10 @@ async function checkFeed(client, fetchXmlFn) {
   // First run: the table is empty — post ONLY the single newest video
   // once, and mark ALL feed videos as seen so the other old videos are
   // never posted later. Only videos published AFTER this seed get
-  // posted on later polls.
+  // posted on later polls. The post goes through postVideoToGuilds,
+  // which checks the channel's own history first — so if the latest
+  // video is already in #youtube (e.g. the DB was wiped by a redeploy
+  // after v6.11 seeded it), nothing is posted.
   const isFirstRun = db.postedYoutubeVideos.count() === 0;
   if (isFirstRun) {
     const latest = newestVideo(videos);
@@ -334,6 +445,8 @@ module.exports = {
   buildVideoMessage,
   findTargetChannel,
   newestVideo,
+  messageContainsVideoId,
+  videoAlreadyPostedInChannel,
   postVideoToGuilds,
   checkFeed,
   start

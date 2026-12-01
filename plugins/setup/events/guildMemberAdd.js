@@ -43,7 +43,7 @@ module.exports = {
         }
       }
       if (welcomeChannel) {
-          const rawMessage = config.welcomeMessage || 'Welcome {user} to **{server}**! We are now at {membercount} members.';
+          const rawMessage = config.welcomeMessage || "🎮 Welcome {user} to **{server}** — you're member #{membercount}!\nFirst: click ✅ Verify in <#1577318996716290179> to unlock the server, then pick your roles in <#1577389339581612163> and check <#1529121896602533888> for the latest MLBB leaks & events. GLHF! 🏆";
           const formattedMessage = rawMessage
             .replace(/{user}/g, member.toString())
             .replace(/{server}/g, guild.name)

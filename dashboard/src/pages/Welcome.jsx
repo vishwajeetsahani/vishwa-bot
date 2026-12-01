@@ -18,7 +18,7 @@ export default function Welcome() {
   // Form & Card Config State
   const [enabled, setEnabled] = useState(true);
   const [channelId, setChannelId] = useState('');
-  const [message, setMessage] = useState('Welcome {user} to **{server}**! We are now at {membercount} members.');
+  const [message, setMessage] = useState("🎮 Welcome {user} to **{server}** — you're member #{membercount}!\nFirst: click ✅ Verify in <#1577318996716290179> to unlock the server, then pick your roles in <#1577389339581612163> and check <#1529121896602533888> for the latest MLBB leaks & events. GLHF! 🏆");
   const [customText, setCustomText] = useState('Welcome to the server!');
 
   const [cardDesignerConfig, setCardDesignerConfig] = useState({

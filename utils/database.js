@@ -155,9 +155,10 @@ class SqlJsWrapper {
         anti_invite BOOLEAN DEFAULT 1,
         anti_spam BOOLEAN DEFAULT 1,
         welcome_channel_id TEXT DEFAULT NULL,
-        welcome_message TEXT DEFAULT 'Welcome {user} to **{server}**! We are now at {membercount} members.',
+        welcome_message TEXT DEFAULT '🎮 Welcome {user} to **{server}** — you''re member #{membercount}!
+First: click ✅ Verify in <#1577318996716290179> to unlock the server, then pick your roles in <#1577389339581612163> and check <#1529121896602533888> for the latest MLBB leaks & events. GLHF! 🏆',
         goodbye_channel_id TEXT DEFAULT NULL,
-        goodbye_message TEXT DEFAULT '{user} has left **{server}**. We are now at {membercount} members.',
+        goodbye_message TEXT DEFAULT '👋 {user} left **{server}**. Thanks for being part of the squad — you''re always welcome back! We''re now at {membercount} members.',
         log_channel_id TEXT DEFAULT NULL,
         auto_role_id TEXT DEFAULT NULL,
         spam_threshold INTEGER DEFAULT 5,

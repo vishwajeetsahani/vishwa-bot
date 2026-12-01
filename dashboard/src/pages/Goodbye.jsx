@@ -18,7 +18,7 @@ export default function Goodbye() {
   // Form & Card Config State
   const [enabled, setEnabled] = useState(true);
   const [channelId, setChannelId] = useState('');
-  const [message, setMessage] = useState('{user} has left **{server}**. We are now at {membercount} members.');
+  const [message, setMessage] = useState("👋 {user} left **{server}**. Thanks for being part of the squad — you're always welcome back! We're now at {membercount} members.");
   const [customText, setCustomText] = useState('Hope to see you again!');
 
   const [cardDesignerConfig, setCardDesignerConfig] = useState({

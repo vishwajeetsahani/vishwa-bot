@@ -51,7 +51,7 @@ module.exports = {
         }
       }
       if (goodbyeChannel) {
-          const rawMessage = config.goodbyeMessage || '{user} has left **{server}**. We are now at {membercount} members.';
+          const rawMessage = config.goodbyeMessage || "👋 {user} left **{server}**. Thanks for being part of the squad — you're always welcome back! We're now at {membercount} members.";
           const formattedMessage = rawMessage
             .replace(/{user}/g, `**${member.user.tag}**`)
             .replace(/{server}/g, guild.name)
