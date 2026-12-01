@@ -19,6 +19,18 @@ module.exports = {
     
     const guild = member.guild;
 
+    // v6.10: forget the member's verification when they leave. Discord
+    // strips all roles on leave, so a stale verified_members row would
+    // make a rejoining member look "already verified" while they have
+    // no role. Best-effort and first, so it runs even if the goodbye
+    // message below fails.
+    try {
+      const { removeVerified } = require('../../../utils/verificationService');
+      if (typeof removeVerified === 'function') {
+        removeVerified(db, guild.id, member.id);
+      }
+    } catch (e) { /* cleanup is best-effort */ }
+
     try {
       const config = db.configs.get(guild.id);
 

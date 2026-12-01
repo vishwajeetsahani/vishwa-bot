@@ -145,6 +145,14 @@ class QuestGenerator {
     for (const rType of rotationTypes) {
       const currentRotation = db.questRotations.get(guildId, rType);
       const isExpired = !currentRotation || new Date(nowStr) >= new Date(currentRotation.nextReset);
+      // v6.10: first-ever generation (no rotation row at all — e.g. a
+      // fresh DB after a redeploy wiped data/vishwa.db) is a SILENT
+      // seed, not a "Reset". Before this, every redeploy re-rolled all
+      // quests and posted "🔄 Daily/Weekly/Monthly Reset" to #quest-log,
+      // so the log always ended with reset messages from boot time and
+      // it looked like quests "restarted" on every GitHub pull. A real
+      // rotation (an existing row that actually expired) still announces.
+      const isFirstGeneration = !currentRotation;
 
       if (isExpired) {
         console.log(`[QuestGenerator] Rotating "${rType}" quests for guild ${guildId}...`);
@@ -225,11 +233,17 @@ class QuestGenerator {
         tx();
         console.log(`[QuestGenerator] Generated ${countToGenerate} new "${rType}" quests for guild ${guildId}. Next reset: ${period.nextReset}`);
 
-        // Update Quest Log Channel and Quest Panel
+        // Update Quest Log Channel and Quest Panel. The board is always
+        // refreshed so it shows the new quests; the "Reset" log embed
+        // is only posted for a genuine rotation (see isFirstGeneration
+        // above) — a first seed after a fresh DB must not announce a
+        // reset that never happened.
         try {
           const questPanel = container.has('questPanel') ? container.resolve('questPanel') : null;
           if (questPanel) {
-            await questPanel.sendLogEmbed(guildId, `${rType} Reset`, { questCount: countToGenerate });
+            if (!isFirstGeneration) {
+              await questPanel.sendLogEmbed(guildId, `${rType} Reset`, { questCount: countToGenerate });
+            }
             await questPanel.sendOrUpdatePanel(guildId);
           }
         } catch (err) {

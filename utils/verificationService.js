@@ -79,6 +79,18 @@ function markVerified(db, guildId, userId) {
 }
 
 /**
+ * v6.10: forget a member's verification when they LEAVE the server.
+ * Discord strips all roles on leave, so a stale row would make a
+ * rejoining member look "already verified" while they have no role.
+ * Called from guildMemberRemove; best-effort, never throws.
+ */
+function removeVerified(db, guildId, userId) {
+  try {
+    db.sqlite.prepare('DELETE FROM verified_members WHERE guild_id = ? AND user_id = ?').run(guildId, userId);
+  } catch (e) { /* cleanup is best-effort */ }
+}
+
+/**
  * Raise the guild verification level to HIGH (verified email + 5 min
  * on Discord required before sending messages). Discord's own gate.
  * @param {import('discord.js').Guild} guild
@@ -187,11 +199,18 @@ async function handleVerifyButton(interaction, client) {
   }
   const db = getDb();
 
-  // Already verified? (role or audit row) — give the role once, never twice.
+  // Already verified? Only the member's ACTUAL role counts.
+  // v6.10: the verified_members row alone is NOT enough — it survives
+  // a member leaving (Discord strips roles on leave), so a rejoiner
+  // with a stale row but no role was told "already verified" and got
+  // nothing. If they have the role, they are verified (double-click
+  // protection). If they only have the row, fall through and re-grant
+  // the role below instead of replying "already verified".
   let config = null;
   try { config = db.configs.get(guild.id); } catch (e) { config = null; }
   const autoRoleId = config ? config.autoRole : null;
-  if ((autoRoleId && hasRole(member, autoRoleId)) || isAlreadyVerified(db, guild.id, member.id)) {
+  const wasVerifiedBefore = isAlreadyVerified(db, guild.id, member.id);
+  if (autoRoleId && hasRole(member, autoRoleId)) {
     return interaction.reply({ content: '✅ You are already verified — welcome in!', ephemeral: true });
   }
 
@@ -250,7 +269,9 @@ async function handleVerifyButton(interaction, client) {
   } catch (e) { /* logging is best-effort */ }
 
   return interaction.reply({
-    content: `✅ Verified! Welcome to **${guild.name}** — you can now see all the channels. Enjoy! 🎮`,
+    content: wasVerifiedBefore
+      ? `✅ Verified! Welcome back to **${guild.name}** — you can now see all the channels again. Enjoy! 🎮`
+      : `✅ Verified! Welcome to **${guild.name}** — you can now see all the channels. Enjoy! 🎮`,
     ephemeral: true
   });
 }
@@ -262,5 +283,6 @@ module.exports = {
   handleVerifyButton,
   ensureGuildVerificationLevel,
   isAlreadyVerified,
-  markVerified
+  markVerified,
+  removeVerified
 };
