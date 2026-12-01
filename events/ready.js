@@ -75,6 +75,16 @@ module.exports = {
       leaderboardService.startSchedulerWorker(client);
     }
 
+    // Start YouTube Auto-Notifier (v6.11) — polls the @vyntrixplays RSS
+    // feed every 15 min and posts new videos to #youtube (fallback
+    // #updates). First run seeds silently, so no old-video spam.
+    try {
+      const youtubeNotifier = require('../utils/youtubeNotifier');
+      youtubeNotifier.start(client);
+    } catch (err) {
+      console.error('[Ready] YouTube notifier failed to start:', err.message);
+    }
+
     // v6: startup self-heal — seeds the shop, refreshes the Shop and
     // Quest boards IN PLACE (adopting the pinned boards), creates the
     // auto-leaderboard message and the stat pack if missing. This is

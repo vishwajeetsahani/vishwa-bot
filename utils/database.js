@@ -607,6 +607,19 @@ class SqlJsWrapper {
         FOREIGN KEY (guild_id) REFERENCES guild_configs(guild_id) ON DELETE CASCADE
       );
 
+      -- YouTube auto-notifier (v6.11): video IDs already seen/posted.
+      -- Global by video ID (one configured channel). A row is inserted
+      -- BEFORE the video is posted, so a crash or re-scan can never
+      -- duplicate a post. On the very first run the table is empty and
+      -- the notifier seeds it silently (no posts) — only videos
+      -- published after that seed get posted.
+      CREATE TABLE IF NOT EXISTS posted_youtube_videos (
+        video_id TEXT PRIMARY KEY NOT NULL,
+        title TEXT DEFAULT NULL,
+        published_at TEXT DEFAULT NULL,
+        posted_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      );
+
       CREATE TABLE IF NOT EXISTS xp_anti_farm_logs (
         log_id TEXT PRIMARY KEY NOT NULL,
         guild_id TEXT NOT NULL,
@@ -3013,6 +3026,36 @@ class XpLevelRewardsGrantedRepository {
   }
 }
 
+// YouTube auto-notifier (v6.11): which video IDs have already been seen.
+// Insert-before-post is the dedupe: mark() runs before the embed is sent,
+// so a crash mid-post or a re-scan never re-posts the same video.
+class PostedYoutubeVideosRepository {
+  constructor(db) {
+    this.db = db;
+  }
+
+  has(videoId) {
+    const row = this.db.prepare(
+      'SELECT 1 FROM posted_youtube_videos WHERE video_id = ?'
+    ).get(videoId);
+    return !!row;
+  }
+
+  mark(videoId, title, publishedAt) {
+    this.db.prepare(
+      'INSERT OR IGNORE INTO posted_youtube_videos (video_id, title, published_at) VALUES (?, ?, ?)'
+    ).run(videoId, title || null, publishedAt || null);
+    return true;
+  }
+
+  count() {
+    const row = this.db.prepare(
+      'SELECT COUNT(*) AS n FROM posted_youtube_videos'
+    ).get();
+    return row ? row.n : 0;
+  }
+}
+
 class XpAntiFarmLogsRepository {
   constructor(db, configs) {
     this.db = db;
@@ -3160,6 +3203,7 @@ const xpIgnored = new XpIgnoredEntitiesRepository(sqlite, configs);
 const xpMultipliers = new XpMultipliersRepository(sqlite, configs);
 const xpLevelRewards = new XpLevelRewardsRepository(sqlite, configs);
 const xpLevelRewardsGranted = new XpLevelRewardsGrantedRepository(sqlite, configs);
+const postedYoutubeVideos = new PostedYoutubeVideosRepository(sqlite);
 const xpAntiFarmLogs = new XpAntiFarmLogsRepository(sqlite, configs);
 const xpStats = new XpStatsRepository(sqlite, configs);
 
@@ -4468,6 +4512,7 @@ module.exports = {
   xpMultipliers,
   xpLevelRewards,
   xpLevelRewardsGranted,
+  postedYoutubeVideos,
   xpAntiFarmLogs,
   xpStats,
   statChannels,
