@@ -20,8 +20,9 @@ module.exports = {
       option.setName('interval')
         .setDescription('Interval duration window (e.g. 5s, 10s; default: 5s)')
         .setRequired(false))
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
   modOnly: true,
+  adminOnly: true,
 
   async execute(interaction, client) {
     const enabled = interaction.options.getBoolean('enabled');

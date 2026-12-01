@@ -29,6 +29,36 @@ const DEFAULT_PACK_TEMPLATES = [
   { statType: 'level_ups_today', nameTemplate: '🎉 Level-Ups Today: {level_ups_today}', channelType: 'GUILD_VOICE', position: 11 }
 ];
 
+// Normalized label for each stat, used to recognise an already-existing
+// stat channel in the guild BY ITS NAME (not by the DB): a stat channel
+// is named "<icon> <Label>: <value>", e.g. "👥 Members: 4" or
+// "📆 Joined Today: 0". The label is the part before the ':'.
+const STAT_TYPE_LABELS = {
+  members: 'members',
+  humans: 'humans',
+  bots: 'bots',
+  online: 'online',
+  joins_today: 'joined-today',
+  joins_week: 'joined-this-week',
+  joins_month: 'joined-this-month',
+  boosters: 'boosters',
+  boost_level: 'boost-level',
+  highest_level: 'highest-level',
+  active_users: 'active-this-week',
+  level_ups_today: 'level-ups-today'
+};
+
+// Per-guild in-memory lock so two concurrent ensureDefaultPack calls
+// (startup + dashboard, or a double ready event) can never both see an
+// empty DB and both create a pack. Calls chain instead of racing.
+const _packLocks = new Map();
+
+function statLabelOfChannelName(name) {
+  if (!name || typeof name !== 'string') return '';
+  const { normalizeChannelName } = require('../../../utils/channelLock');
+  return normalizeChannelName(name.split(':')[0]);
+}
+
 class StatChannelService {
   // -----------------------------------------------------------------------
   // Permission Checker
@@ -250,41 +280,159 @@ class StatChannelService {
     });
   }
 
-  async createDefaultPack(guildId, client) {
-    const guild = client?.guilds?.cache?.get(guildId);
-    let categoryId = null;
+  // -----------------------------------------------------------------------
+  // Pack reconciliation (v6.4) — the duplication fix.
+  //
+  // BUG (live 1 Dec 2026): every stat channel appeared TWICE. Root cause:
+  // dedupe was DB-ONLY. ensureDefaultPack() created a pack whenever
+  // guild_stat_channels was empty, and createDefaultPack() skipped only
+  // statTypes already in the DB. The live DB was wiped on redeploy, so
+  // the next boot saw an empty DB and created a SECOND full pack next to
+  // the 12 channels still sitting in Discord — and the sweep worker only
+  // renames channels that have a DB row, so the orphans were never
+  // cleaned up either. Two concurrent ensures had the same race.
+  //
+  // Fix: reconcile against the REAL guild channels, not just the DB.
+  // For each stat: adopt an existing channel with the right name (persist
+  // its ID), create one only if none exists, and delete extras. A channel
+  // is only ever deleted when we are sure the bot made it: it is a voice
+  // channel whose name matches a known stat label AND (it lives in the
+  // SERVER STATS category OR a DB row points at it). User-made channels
+  // are never touched.
+  // -----------------------------------------------------------------------
 
-    if (guild) {
-      const permCheck = this.checkPermissions(guild);
-      if (!permCheck.valid) {
-        throw new Error(permCheck.reason);
-      }
+  /**
+   * All voice channels in the guild whose name matches a stat type.
+   * Oldest first (creation order), so the keeper is the original.
+   */
+  findStatChannelsByType(guild, statType) {
+    const want = STAT_TYPE_LABELS[statType];
+    if (!want || !guild || !guild.channels || !guild.channels.cache) return [];
+    const cache = guild.channels.cache;
+    const values = typeof cache.values === 'function' ? Array.from(cache.values()) : cache;
+    const found = [];
+    for (const ch of values) {
+      if (!ch || ch.type !== ChannelType.GuildVoice) continue;
+      if (statLabelOfChannelName(ch.name) === want) found.push(ch);
+    }
+    found.sort((a, b) => (a.createdTimestamp || 0) - (b.createdTimestamp || 0)
+      || String(a.id).localeCompare(String(b.id)));
+    return found;
+  }
 
-      // Check if Category already exists (name normalized: the live
-      // category is stylised, e.g. "📊┃𝖲𝖤𝖱𝖵𝖤𝖱 𝖲𝖳𝖠𝖳𝖲").
-      const { normalizeChannelName } = require('../../../utils/channelLock');
-      const existingCategory = guild.channels.cache.find(c => c.type === ChannelType.GuildCategory && normalizeChannelName(c.name) === 'server-stats');
-      if (existingCategory) {
-        categoryId = existingCategory.id;
-      } else {
-        const category = await guild.channels.create({
-          name: '📊 SERVER STATS',
-          type: ChannelType.GuildCategory,
-          position: 0,
-          reason: 'Default Statistics Pack Category'
-        }).catch(() => null);
-        if (category) categoryId = category.id;
+  /** Is this channel safe to delete as a duplicate? (Bot-made only.) */
+  _isDeletableStatChannel(guild, channel, dbRows) {
+    if (!channel || channel.type !== ChannelType.GuildVoice) return false;
+    if (dbRows && dbRows.some(r => r.channelId === channel.id)) return true;
+    const parent = channel.parentId
+      ? (guild.channels.cache.get(channel.parentId) || null) : null;
+    if (!parent) return false;
+    const { normalizeChannelName } = require('../../../utils/channelLock');
+    return normalizeChannelName(parent.name) === 'server-stats';
+  }
+
+  /** Find the SERVER STATS category (normalized name), creating it if needed. */
+  async _resolveStatCategory(guild) {
+    const { normalizeChannelName } = require('../../../utils/channelLock');
+    const existingCategory = guild.channels.cache.find(c => c.type === ChannelType.GuildCategory && normalizeChannelName(c.name) === 'server-stats');
+    if (existingCategory) return existingCategory.id;
+    const category = await guild.channels.create({
+      name: '📊 SERVER STATS',
+      type: ChannelType.GuildCategory,
+      position: 0,
+      reason: 'Default Statistics Pack Category'
+    }).catch(() => null);
+    return category ? category.id : null;
+  }
+
+  /**
+   * Reconcile one guild's stat pack against reality. Idempotent: safe to
+   * run on every boot and twice in a row.
+   * @returns {Promise<Array>} the DB rows created in this run (usually [])
+   */
+  async reconcileStatPack(guildId, client) {
+    const guild = client?.guilds?.cache?.get(guildId) || null;
+    const created = [];
+    if (!guild) {
+      // No live guild (e.g. dashboard call while the bot is down):
+      // fall back to the old DB-only dedupe so rows can still be made.
+      const existingTypes = new Set(db.statChannels.list(guildId).map(i => i.statType));
+      for (const t of DEFAULT_PACK_TEMPLATES) {
+        if (existingTypes.has(t.statType)) continue;
+        try {
+          created.push(await this.createStatChannel(guildId, {
+            statType: t.statType, nameTemplate: t.nameTemplate,
+            channelType: t.channelType, position: t.position,
+            categoryId: null, refreshInterval: 300, enabled: true, autoUpdate: true
+          }, client));
+        } catch (err) {
+          console.error(`[StatChannelService reconcile] Failed template ${t.statType}:`, err.message);
+        }
       }
+      return created;
     }
 
-    // Dedupe: skip templates whose statType already exists for this guild,
-    // so re-running "create default pack" only adds NEW stats (e.g. the
-    // booster / level stats added in v5) instead of duplicating the old ones.
-    const existingTypes = new Set(db.statChannels.list(guildId).map(i => i.statType));
+    const permCheck = this.checkPermissions(guild);
+    if (!permCheck.valid) throw new Error(permCheck.reason);
+    const categoryId = await this._resolveStatCategory(guild);
 
-    const createdItems = [];
+    const rows = db.statChannels.list(guildId);
+    const rowsByType = new Map();
+    for (const r of rows) {
+      if (!rowsByType.has(r.statType)) rowsByType.set(r.statType, []);
+      rowsByType.get(r.statType).push(r);
+    }
+
     for (const t of DEFAULT_PACK_TEMPLATES) {
-      if (existingTypes.has(t.statType)) continue;
+      const typeRows = rowsByType.get(t.statType) || [];
+      const matching = this.findStatChannelsByType(guild, t.statType);
+
+      // Keeper: prefer a DB row whose channel still exists, else the
+      // oldest matching channel in Discord.
+      let keeper = null;
+      for (const r of typeRows) {
+        const ch = r.channelId ? guild.channels.cache.get(r.channelId) : null;
+        if (ch && matching.some(m => m.id === ch.id)) { keeper = ch; break; }
+      }
+      if (!keeper && matching.length > 0) keeper = matching[0];
+
+      // Delete extra Discord channels for this stat (duplicates only).
+      for (const ch of matching) {
+        if (keeper && ch.id === keeper.id) continue;
+        if (!this._isDeletableStatChannel(guild, ch, typeRows)) continue;
+        try {
+          await ch.delete('Vishwa Bot duplicate stat channel cleanup');
+          console.log(`[StatChannelService] Deleted duplicate ${t.statType} channel ${ch.id} (${ch.name})`);
+          db.statChannels.logAction(guildId, 'DUPLICATE_REMOVED', { channelId: ch.id, statType: t.statType, details: `Removed duplicate stat channel "${ch.name}"` });
+        } catch (err) {
+          console.error(`[StatChannelService] Failed to delete duplicate ${t.statType} channel ${ch.id}:`, err.message);
+        }
+      }
+
+      // Drop extra / stale DB rows for this stat, keeping the keeper's row.
+      for (const r of typeRows) {
+        if (keeper && r.channelId === keeper.id) continue;
+        try { db.statChannels.delete(guildId, r.id); } catch (e) { /* best effort */ }
+      }
+
+      if (keeper) {
+        // Exactly one DB row must point at the keeper (adopt it if the
+        // DB lost the row, e.g. after a DB wipe on redeploy).
+        const keeperRow = typeRows.find(r => r.channelId === keeper.id);
+        if (!keeperRow) {
+          const adopted = db.statChannels.create(guildId, {
+            statType: t.statType, channelId: keeper.id,
+            nameTemplate: t.nameTemplate, channelType: t.channelType,
+            categoryId, position: t.position,
+            refreshInterval: 300, enabled: true, autoUpdate: true,
+            lastValue: keeper.name
+          });
+          console.log(`[StatChannelService] Adopted existing ${t.statType} channel ${keeper.id} (${keeper.name})`);
+        }
+        continue;
+      }
+
+      // Nothing exists anywhere — create it.
       try {
         const item = await this.createStatChannel(guildId, {
           statType: t.statType,
@@ -296,34 +444,50 @@ class StatChannelService {
           enabled: true,
           autoUpdate: true
         }, client);
-        createdItems.push(item);
+        created.push(item);
       } catch (err) {
-        console.error(`[StatChannelService defaultPack] Failed template ${t.statType}:`, err.message);
+        console.error(`[StatChannelService reconcile] Failed template ${t.statType}:`, err.message);
       }
     }
 
-    db.statChannels.logAction(guildId, 'DEFAULT_PACK_CREATED', { details: `Created default statistics pack with ${createdItems.length} channels` });
-    return createdItems;
+    return created;
+  }
+
+  async createDefaultPack(guildId, client) {
+    const created = await this._reconcileLocked(guildId, client);
+    db.statChannels.logAction(guildId, 'DEFAULT_PACK_CREATED', { details: `Reconciled default statistics pack, created ${created.length} channel(s)` });
+    return created;
   }
 
   /**
-   * v6: make sure the default stat pack exists for a guild, creating it
-   * if the guild has no stat-channel configs at all. The sweep worker
-   * only renames channels that are already configured, so without this
-   * the pack never appeared live — the user had to find a dashboard
-   * button. Called automatically on startup (utils/startupSync.js).
+   * v6: make sure the default stat pack exists for a guild. Runs the
+   * reconcile on every boot (via utils/startupSync.js): adopts channels
+   * that already exist, creates missing ones, deletes duplicates.
+   * Serialized per guild so concurrent calls can never both create.
    * @returns {Promise<number>} number of channels created (0 if already set up)
    */
   async ensureDefaultPack(guildId, client) {
-    const existing = db.statChannels.list(guildId);
-    if (existing && existing.length > 0) return 0;
     try {
-      const created = await this.createDefaultPack(guildId, client);
-      console.log(`[StatChannelService] Auto-created default stat pack (${created.length} channels) for guild ${guildId}`);
+      const created = await this._reconcileLocked(guildId, client);
+      if (created.length > 0) {
+        console.log(`[StatChannelService] Auto-created default stat pack (${created.length} channels) for guild ${guildId}`);
+      }
       return created.length;
     } catch (err) {
       console.error(`[StatChannelService] Auto-create default pack failed for guild ${guildId}:`, err.message);
       return 0;
+    }
+  }
+
+  /** Serialize reconcile runs per guild (in-memory lock). */
+  async _reconcileLocked(guildId, client) {
+    const prev = _packLocks.get(guildId) || Promise.resolve();
+    const run = prev.catch(() => {}).then(() => this.reconcileStatPack(guildId, client));
+    _packLocks.set(guildId, run);
+    try {
+      return await run;
+    } finally {
+      if (_packLocks.get(guildId) === run) _packLocks.delete(guildId);
     }
   }
 

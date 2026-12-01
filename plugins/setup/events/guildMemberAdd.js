@@ -25,9 +25,24 @@ module.exports = {
       // -----------------------------------------------------------------
       // Dispatch Welcome Alert Message
       // -----------------------------------------------------------------
+      // v6.4: welcome channel = configured ID first (cache, else fetch);
+      // if not configured, fall back to the channel named 'welcome'
+      // (normalized — matches the stylised name) and persist it, so the
+      // next join uses it directly. Never fail silently.
+      const { findChannelByName } = require('../../../utils/channelLock');
+      let welcomeChannel = null;
       if (config.welcomeChannel) {
-        const welcomeChannel = guild.channels.cache.get(config.welcomeChannel);
-        if (welcomeChannel) {
+        welcomeChannel = guild.channels.cache.get(config.welcomeChannel)
+          || await guild.channels.fetch(config.welcomeChannel).catch(() => null);
+      }
+      if (!welcomeChannel) {
+        const byName = findChannelByName(guild, 'welcome');
+        if (byName) {
+          welcomeChannel = byName;
+          db.configs.update(guild.id, { welcomeChannel: byName.id });
+        }
+      }
+      if (welcomeChannel) {
           const rawMessage = config.welcomeMessage || 'Welcome {user} to **{server}**! We are now at {membercount} members.';
           const formattedMessage = rawMessage
             .replace(/{user}/g, member.toString())
@@ -62,7 +77,6 @@ module.exports = {
           await welcomeChannel.send(sendPayload).catch(err => {
             errors.log(err, `guildMemberAdd:welcome_send:${guild.id}`);
           });
-        }
       }
 
       // -----------------------------------------------------------------

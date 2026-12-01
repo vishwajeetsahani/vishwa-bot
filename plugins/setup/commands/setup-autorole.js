@@ -9,8 +9,9 @@ module.exports = {
       option.setName('role')
         .setDescription('The role to assign automatically')
         .setRequired(true))
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
   modOnly: true,
+  adminOnly: true,
 
   async execute(interaction, client) {
     const role = interaction.options.getRole('role');

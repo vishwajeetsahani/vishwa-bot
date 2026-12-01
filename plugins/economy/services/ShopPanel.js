@@ -22,15 +22,14 @@ class ShopPanel {
 
     const shopSettings = db.shopSettings.get(guildId);
     let panelRecord = db.persistentPanels.get(guildId, 'shop');
-    let channelId = targetChannelId || (panelRecord ? panelRecord.channelId : null);
-
-    if (!channelId) {
-      // Fallback: check if shop_channel_id is configured in guild_configs
-      const guildConf = db.configs.get(guildId);
-      if (guildConf && guildConf.shopChannel) {
-        channelId = guildConf.shopChannel;
-      }
-    }
+    // v6.4: the admin's configured channel wins. The panel record only
+    // remembers where the board is — if it outranked the config, changing
+    // the shop channel in /community setup would be silently ignored
+    // forever (the board would keep editing in place in the old channel).
+    const guildConf = db.configs.get(guildId);
+    let channelId = targetChannelId
+      || (guildConf && guildConf.shopChannel)
+      || (panelRecord ? panelRecord.channelId : null);
 
     // v6: if no channel is configured anywhere, resolve #shop BY NAME
     // (normalized — the live server's channel is stylised, e.g.
@@ -143,6 +142,23 @@ class ShopPanel {
         .setStyle(ButtonStyle.Secondary)
         .setEmoji('🔄')
     );
+
+    // v6.4: board follows the configured channel. If the stored board
+    // lives in a different channel, delete the stale board there and
+    // post a fresh one here — otherwise the server ends up with two
+    // shop boards (one stale, one live).
+    if (panelRecord && panelRecord.messageId && panelRecord.channelId && panelRecord.channelId !== channel.id) {
+      try {
+        const oldChannel = (guild && (guild.channels.cache.get(panelRecord.channelId)
+          || await guild.channels.fetch(panelRecord.channelId).catch(() => null)))
+          || client.channels.cache.get(panelRecord.channelId)
+          || await client.channels.fetch(panelRecord.channelId).catch(() => null);
+        const oldMsg = oldChannel && oldChannel.messages
+          ? await oldChannel.messages.fetch(panelRecord.messageId).catch(() => null) : null;
+        if (oldMsg) await oldMsg.delete().catch(() => null);
+      } catch (e) { /* best effort — stale board stays, new one still posts */ }
+      panelRecord = null;
+    }
 
     let message = null;
     if (panelRecord && panelRecord.messageId) {

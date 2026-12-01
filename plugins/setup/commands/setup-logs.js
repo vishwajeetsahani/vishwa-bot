@@ -10,8 +10,9 @@ module.exports = {
         .setDescription('The channel where moderation actions should be logged')
         .addChannelTypes(ChannelType.GuildText)
         .setRequired(true))
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
   modOnly: true,
+  adminOnly: true,
 
   async execute(interaction, client) {
     const channel = interaction.options.getChannel('channel');

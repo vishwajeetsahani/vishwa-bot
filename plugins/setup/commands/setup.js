@@ -27,8 +27,9 @@ module.exports = {
     .addSubcommand(sub =>
       sub.setName('goodbye')
         .setDescription('Configure goodbye cards for leaving members.'))
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
   modOnly: true,
+  adminOnly: true,
 
   async execute(interaction, client) {
     const subcommand = interaction.options.getSubcommand();

@@ -3999,16 +3999,18 @@ class GuildVipSettingsRepository {
       `).run(catId, guildId);
     }
 
-    // v6: the hand-made "VIP" item at 1,000 vy Coin that the live board
+    // v6.4: the hand-made "VIP" item at 1,000 vy Coin that the live board
     // showed NEVER granted a tier — only items whose id starts with
     // 'vip_role_tier_' do (EconomyHubManager checks the id prefix).
     // Convert it into the real tier-1 item: re-id it to the tier-1 id
     // (and re-point any inventory / order rows at the old id), so buying
-    // the 1,000-coin VIP now grants +10% like the board promises. The
-    // tier-1 price then becomes 1,000 (not the 2,000 default) so the
-    // seed loop below does not overwrite it back.
+    // it now grants +10% like the board promises. The tier-1 price stays
+    // the standard price (settings.vipPrice, default 2,000) so the board
+    // matches the July screenshot — VIP 2,000 / VIP+ 3,500 / MVP 5,000 /
+    // Elite 7,500 / Legend 10,000. (v6 briefly made it 1,000; that put
+    // the wrong price on the board.)
     const tier1Id = `vip_role_tier_1_${guildId}`;
-    let tier1Price = settings.vipPrice;
+    const tier1Price = settings.vipPrice;
     try {
       const manualVip = this.db.prepare(`
         SELECT item_id FROM guild_shop_items
@@ -4030,7 +4032,6 @@ class GuildVipSettingsRepository {
         for (const table of ['inventory', 'guild_orders']) {
           try { this.db.prepare(`UPDATE ${table} SET item_id = ? WHERE item_id = ? AND guild_id = ?`).run(tier1Id, oldId, guildId); } catch (e) { /* table/column may not exist */ }
         }
-        tier1Price = 1000;
         console.log(`[VipSettings] Converted manual VIP (1,000) item ${oldId} into tier-1 item ${tier1Id} in guild ${guildId}`);
       }
     } catch (e) { /* conversion is best-effort; tier seeding below still runs */ }

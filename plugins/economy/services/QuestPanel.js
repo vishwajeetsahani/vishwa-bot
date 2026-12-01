@@ -24,21 +24,17 @@ class QuestPanel {
     const client = this.getClient();
     if (!client) return;
 
-    const settings = db.questSettings.get(guildId);
-    let channelId = settings ? settings.questChannelId : null;
+    let settings = db.questSettings.get(guildId);
+    // v6.4: the admin's configured quest channel (from /community setup)
+    // wins over the stored questChannelId, which is only a cache of the
+    // last by-name fallback — otherwise changing the channel in setup
+    // would be silently ignored forever (the board would keep editing in
+    // place in the old channel). Then the channel NAMED 'quest'.
+    const conf = db.configs.get(guildId);
+    let channelId = (conf && conf.questChannel) || (settings ? settings.questChannelId : null);
 
-    // v6: if no quest channel is configured, fall back to the guild
-    // config override, then to the channel NAMED 'quest' (normalized —
-    // the live server's channel is stylised, e.g. "⚔️┃𝖖𝖚𝖊𝖘𝖙").
-    // v5 returned early here, so the pinned board was never edited and
-    // stayed on its August text ("Next Daily Reset: 4 months ago").
-    // Persist the resolved ID so later runs use it directly.
     let guild = client.guilds.cache.get(guildId)
       || await client.guilds.fetch(guildId).catch(() => null);
-    if (!channelId) {
-      const conf = db.configs.get(guildId);
-      if (conf && conf.questChannel) channelId = conf.questChannel;
-    }
     if (!channelId && guild) {
       const { findChannelByName } = require('../../../utils/channelLock');
       const byName = findChannelByName(guild, 'quest');
@@ -62,6 +58,28 @@ class QuestPanel {
     if (!channel) {
       console.warn(`[QuestPanel] Configured channel ${channelId} not found in cache/fetch for guild ${guildId}`);
       return;
+    }
+
+    // v6.4: board follows the configured channel. If the stored board
+    // lives in a different channel, delete the stale board there and
+    // post a fresh one here — otherwise the server ends up with two
+    // quest boards (one stale, one live).
+    if (settings && settings.questPanelMessageId && settings.questChannelId && settings.questChannelId !== channelId) {
+      try {
+        const oldChannel = (guild && (guild.channels.cache.get(settings.questChannelId)
+          || await guild.channels.fetch(settings.questChannelId).catch(() => null)))
+          || client.channels.cache.get(settings.questChannelId)
+          || await client.channels.fetch(settings.questChannelId).catch(() => null);
+        const oldMsg = oldChannel && oldChannel.messages
+          ? await oldChannel.messages.fetch(settings.questPanelMessageId).catch(() => null) : null;
+        if (oldMsg) await oldMsg.delete().catch(() => null);
+      } catch (e) { /* best effort — stale board stays, new one still posts */ }
+      db.questSettings.update(guildId, { questPanelMessageId: null, questChannelId: channelId });
+      settings = db.questSettings.get(guildId);
+    } else if (settings && channelId && settings.questChannelId !== channelId) {
+      // Keep the stored channel in sync with the configured one.
+      try { db.questSettings.update(guildId, { questChannelId: channelId }); } catch (e) { /* best effort */ }
+      settings = db.questSettings.get(guildId);
     }
 
     // Fetch active quests count

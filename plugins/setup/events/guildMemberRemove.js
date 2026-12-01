@@ -22,9 +22,23 @@ module.exports = {
     try {
       const config = db.configs.get(guild.id);
 
+      // v6.4: farewell channel = configured ID first (cache, else
+      // fetch); if not configured, fall back to the channel named
+      // 'farewell' (normalized) and persist it. Never fail silently.
+      const { findChannelByName } = require('../../../utils/channelLock');
+      let goodbyeChannel = null;
       if (config.goodbyeChannel) {
-        const goodbyeChannel = guild.channels.cache.get(config.goodbyeChannel);
-        if (goodbyeChannel) {
+        goodbyeChannel = guild.channels.cache.get(config.goodbyeChannel)
+          || await guild.channels.fetch(config.goodbyeChannel).catch(() => null);
+      }
+      if (!goodbyeChannel) {
+        const byName = findChannelByName(guild, 'farewell');
+        if (byName) {
+          goodbyeChannel = byName;
+          db.configs.update(guild.id, { goodbyeChannel: byName.id });
+        }
+      }
+      if (goodbyeChannel) {
           const rawMessage = config.goodbyeMessage || '{user} has left **{server}**. We are now at {membercount} members.';
           const formattedMessage = rawMessage
             .replace(/{user}/g, `**${member.user.tag}**`)
@@ -59,7 +73,6 @@ module.exports = {
           await goodbyeChannel.send(sendPayload).catch(err => {
             errors.log(err, `guildMemberRemove:goodbye_send:${guild.id}`);
           });
-        }
       }
     } catch (err) {
       errors.log(err, `guildMemberRemove:main:${guild.id}`);

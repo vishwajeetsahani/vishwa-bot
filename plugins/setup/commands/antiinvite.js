@@ -9,8 +9,9 @@ module.exports = {
       option.setName('enabled')
         .setDescription('Whether anti-invite should be active')
         .setRequired(true))
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
   modOnly: true,
+  adminOnly: true,
 
   async execute(interaction, client) {
     const enabled = interaction.options.getBoolean('enabled');

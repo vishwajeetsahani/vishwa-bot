@@ -26,6 +26,13 @@ module.exports = {
         .addChannelOption(o => o.setName('event-channel').setDescription('Channel for Event notifications.').addChannelTypes(ChannelType.GuildText))
         .addChannelOption(o => o.setName('leaderboard-channel').setDescription('Channel for Leaderboard notifications.').addChannelTypes(ChannelType.GuildText))
         .addChannelOption(o => o.setName('admin-log-channel').setDescription('Channel for Admin Log notifications.').addChannelTypes(ChannelType.GuildText))
+        // v6.4: the four channels the setup hub was missing — quest log,
+        // welcome, farewell and the general log channel. All four are
+        // picked here the same way as the nine above.
+        .addChannelOption(o => o.setName('quest-log-channel').setDescription('Channel for quest completion logs.').addChannelTypes(ChannelType.GuildText))
+        .addChannelOption(o => o.setName('welcome-channel').setDescription('Channel for welcome messages.').addChannelTypes(ChannelType.GuildText))
+        .addChannelOption(o => o.setName('farewell-channel').setDescription('Channel for farewell messages.').addChannelTypes(ChannelType.GuildText))
+        .addChannelOption(o => o.setName('log-channel').setDescription('Channel for bot logs (AutoMod, verify).').addChannelTypes(ChannelType.GuildText))
         // 9 Toggle Options
         .addBooleanOption(o => o.setName('level-enabled').setDescription('Enable/Disable Level Up notifications.'))
         .addBooleanOption(o => o.setName('economy-enabled').setDescription('Enable/Disable Economy notifications.'))
@@ -39,8 +46,9 @@ module.exports = {
         // Generic custom role option if configuration pings are role-bound
         .addRoleOption(o => o.setName('mention-role').setDescription('Custom role to ping when mention setting is set to Custom Role.'))
     )
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
   modOnly: true,
+  adminOnly: true,
 
   async execute(interaction, client) {
     const db = container.resolve('db');
@@ -63,7 +71,12 @@ module.exports = {
       'achievement-channel': 'achievementChannel',
       'event-channel': 'eventChannel',
       'leaderboard-channel': 'leaderboardChannel',
-      'admin-log-channel': 'adminLogChannel'
+      'admin-log-channel': 'adminLogChannel',
+      // v6.4: welcome / farewell / log live in guild_configs; the
+      // quest-log channel lives in guild_quest_settings (handled below).
+      'welcome-channel': 'welcomeChannel',
+      'farewell-channel': 'goodbyeChannel',
+      'log-channel': 'logChannel'
     };
 
     for (const [optionName, dbKey] of Object.entries(configMap)) {
@@ -81,6 +94,15 @@ module.exports = {
       
       const currentConfig = db.configs.get(guildId);
       console.log(`[TRACE_CMD] Immediately after db.configs.update(). Returned configuration:`, currentConfig);
+    }
+
+    // v6.4: quest-log channel lives in guild_quest_settings, not
+    // guild_configs — same option, different table.
+    const questLogCh = interaction.options.getChannel('quest-log-channel');
+    let questLogApplied = false;
+    if (questLogCh) {
+      db.questSettings.update(guildId, { questLogChannelId: questLogCh.id });
+      questLogApplied = true;
     }
 
     const typeMap = {
@@ -113,7 +135,7 @@ module.exports = {
       }
     }
 
-    const wasOptionsUsed = Object.keys(channelUpdates).length > 0 || settingsAppliedCount > 0;
+    const wasOptionsUsed = Object.keys(channelUpdates).length > 0 || settingsAppliedCount > 0 || questLogApplied;
 
     // -------------------------------------------------------------
     // Dashboard Rendering State
@@ -138,6 +160,8 @@ module.exports = {
     const buildDashboardEmbed = () => {
       const config = db.configs.get(guildId);
       const settings = db.notificationSettings.getAll(guildId);
+      // v6.4: quest-log channel lives in quest settings, not configs.
+      const questSettings = db.questSettings.get(guildId);
 
       const getSet = (type) => settings[type] || { enabled: true, mentionType: 'none', mentionRoleId: null };
 
@@ -153,7 +177,12 @@ module.exports = {
           { name: '💎 Rare Drop Channel (Future)', value: `Channel: ${getChannelMention(config.rareDropChannel)}\nStatus: ${getSet('rare_drop').enabled ? '🟢 Enabled' : '🔴 Disabled'}\nMention: ${formatMention(getSet('rare_drop').mentionType, getSet('rare_drop').mentionRoleId)}` },
           { name: '🏆 Achievement Channel (Future)', value: `Channel: ${getChannelMention(config.achievementChannel)}\nStatus: ${getSet('achievement').enabled ? '🟢 Enabled' : '🔴 Disabled'}\nMention: ${formatMention(getSet('achievement').mentionType, getSet('achievement').mentionRoleId)}` },
           { name: '📊 Leaderboard Channel (Future)', value: `Channel: ${getChannelMention(config.leaderboardChannel)}\nStatus: ${getSet('leaderboard').enabled ? '🟢 Enabled' : '🔴 Disabled'}\nMention: ${formatMention(getSet('leaderboard').mentionType, getSet('leaderboard').mentionRoleId)}` },
-          { name: '📅 Event Channel (Future)', value: `Channel: ${getChannelMention(config.eventChannel)}\nStatus: ${getSet('event').enabled ? '🟢 Enabled' : '🔴 Disabled'}\nMention: ${formatMention(getSet('event').mentionType, getSet('event').mentionRoleId)}` }
+          { name: '📅 Event Channel (Future)', value: `Channel: ${getChannelMention(config.eventChannel)}\nStatus: ${getSet('event').enabled ? '🟢 Enabled' : '🔴 Disabled'}\nMention: ${formatMention(getSet('event').mentionType, getSet('event').mentionRoleId)}` },
+          // v6.4: channel-only rows — no toggle/mention, just the channel.
+          { name: '📜 Quest Log Channel', value: `Channel: ${getChannelMention(questSettings ? questSettings.questLogChannelId : null)}` },
+          { name: '👋 Welcome Channel', value: `Channel: ${getChannelMention(config.welcomeChannel)}` },
+          { name: '💔 Farewell Channel', value: `Channel: ${getChannelMention(config.goodbyeChannel)}` },
+          { name: '📝 Log Channel', value: `Channel: ${getChannelMention(config.logChannel)}` }
         );
     };
 
@@ -168,7 +197,12 @@ module.exports = {
         { label: 'Rare Drops (Future)', value: 'rare_drop', description: 'Configure Rare Drop broadcasts.' },
         { label: 'Achievements (Future)', value: 'achievement', description: 'Configure Achievement logs.' },
         { label: 'Leaderboard (Future)', value: 'leaderboard', description: 'Configure Leaderboard logs.' },
-        { label: 'Events (Future)', value: 'event', description: 'Configure Event announcements.' }
+        { label: 'Events (Future)', value: 'event', description: 'Configure Event announcements.' },
+        // v6.4: channel-only rows (no toggle/mention — just pick a channel).
+        { label: 'Quest Log', value: 'quest_log', description: 'Pick the quest completion log channel.' },
+        { label: 'Welcome', value: 'welcome', description: 'Pick the welcome messages channel.' },
+        { label: 'Farewell', value: 'farewell', description: 'Pick the farewell messages channel.' },
+        { label: 'Log Channel', value: 'log', description: 'Pick the bot logs channel.' }
       ]);
 
       const doneBtn = components.createButton('btn_dashboard_done', '💾 Done', ButtonStyle.Success);
@@ -179,8 +213,32 @@ module.exports = {
       ];
     };
 
+    // v6.4: channel-only types — welcome / farewell / log / quest-log
+    // have no toggle or mention settings, only a channel. They must NOT
+    // create notification-settings rows, so they get a simple editor.
+    const CHANNEL_ONLY_TYPES = {
+      quest_log: { label: 'Quest Log Channel', read: () => { const s = db.questSettings.get(guildId); return s ? s.questLogChannelId : null; } },
+      welcome: { label: 'Welcome Channel', read: () => db.configs.get(guildId).welcomeChannel },
+      farewell: { label: 'Farewell Channel', read: () => db.configs.get(guildId).goodbyeChannel },
+      log: { label: 'Log Channel', read: () => db.configs.get(guildId).logChannel }
+    };
+
     // Helper: Build sub-editor for specific type
     const buildSubEditor = (type) => {
+      if (CHANNEL_ONLY_TYPES[type]) {
+        const info = CHANNEL_ONLY_TYPES[type];
+        const embed = embeds.create('info')
+          .setTitle(`🔧 Edit: ${info.label}`)
+          .setDescription(`Pick the channel for **${info.label}**. Boards, logs and cards post there; if no channel is set, the bot falls back to finding a channel with the matching name.`)
+          .addFields({ name: 'Active Channel', value: getChannelMention(info.read()) });
+        const selectChannel = new ChannelSelectMenuBuilder()
+          .setCustomId('setup_sub_channel')
+          .setPlaceholder('Select destination channel...')
+          .setChannelTypes([ChannelType.GuildText]);
+        const backBtn = components.createButton('btn_sub_back', '◀ Back', ButtonStyle.Secondary);
+        return { embed, components: [components.createRow([selectChannel]), components.createRow([backBtn])] };
+      }
+
       const config = db.configs.get(guildId);
       const settings = db.notificationSettings.get(guildId, type);
 
@@ -263,10 +321,14 @@ module.exports = {
     // Initial respond
     const initialContent = wasOptionsUsed ? '✅ Setup options applied! Review or edit below:' : '🔧 Configure community setup settings:';
     
+    // v6.4: the setup dashboard is admin-only — reply ephemerally so
+    // only the admin who ran it can see it. (The collector already only
+    // accepts interactions from that admin.)
     const reply = await interaction.reply({
       content: initialContent,
       embeds: [buildDashboardEmbed()],
       components: buildDashboardComponents(),
+      ephemeral: true,
       fetchReply: true
     });
 
@@ -299,16 +361,21 @@ module.exports = {
           });
         } else if (i.isChannelSelectMenu() && i.customId === 'setup_sub_channel') {
           const selectedChId = i.values[0];
-          const chKey = typeChannelKeys[currentEditType];
-          
-          console.log(`[TRACE_CMD] Selected option type: ${currentEditType}, channel ID received from Discord: ${selectedChId}`);
-          console.log(`[TRACE_CMD] Immediately before calling db.configs.update(). Guild ID: ${guildId}, Update Object:`, { [chKey]: selectedChId });
-          console.log(`[TRACE_CMD] Invoking db.configs.update().`);
-          db.configs.update(guildId, { [chKey]: selectedChId });
 
-          const currentConfig = db.configs.get(guildId);
-          console.log(`[TRACE_CMD] Immediately after db.configs.update(). Returned configuration:`, currentConfig);
-          
+          // v6.4: channel-only types write to their own store — quest-log
+          // goes to guild_quest_settings, the rest to guild_configs.
+          if (currentEditType === 'quest_log') {
+            db.questSettings.update(guildId, { questLogChannelId: selectedChId });
+          } else if (CHANNEL_ONLY_TYPES[currentEditType]) {
+            const chKey = { welcome: 'welcomeChannel', farewell: 'goodbyeChannel', log: 'logChannel' }[currentEditType];
+            db.configs.update(guildId, { [chKey]: selectedChId });
+          } else {
+            const chKey = typeChannelKeys[currentEditType];
+            console.log(`[TRACE_CMD] Selected option type: ${currentEditType}, channel ID received from Discord: ${selectedChId}`);
+            console.log(`[TRACE_CMD] Immediately before calling db.configs.update(). Guild ID: ${guildId}, Update Object:`, { [chKey]: selectedChId });
+            db.configs.update(guildId, { [chKey]: selectedChId });
+          }
+
           const editor = buildSubEditor(currentEditType);
           await i.update({
             embeds: [editor.embed],

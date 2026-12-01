@@ -57,6 +57,26 @@ function bypassesAutomod(member) {
 }
 
 /**
+ * Determines if a member is a server ADMIN for setup purposes (v6.4).
+ * Strict: server owner, bot owner, or the Administrator permission.
+ * Manage Guild / Manage Messages alone do NOT count — a moderator with
+ * Manage Messages must be rejected from setup commands. (The old
+ * modOnly gate uses bypassesAutomod(), which lets Manage Messages
+ * through; setup commands must NOT use that gate.)
+ *
+ * @param {import('discord.js').GuildMember} member
+ * @returns {boolean} true if the member may run admin-only setup
+ */
+function isAdmin(member) {
+  if (!member) return false;
+  if (isBotOwner(member.id)) return true;
+  if (!member.guild) return false;
+  if (member.guild.ownerId === member.id) return true;
+  if (member.permissions && member.permissions.has(PermissionsBitField.Flags.Administrator)) return true;
+  return false;
+}
+
+/**
  * Determines if a member is allowed to run moderation commands.
  * Requires Manage Messages or higher, or being a Bot Owner / Server Owner.
  *
@@ -131,6 +151,7 @@ function isHigherHierarchy(invoker, target) {
 
 module.exports = {
   isBotOwner,
+  isAdmin,
   bypassesAutomod,
   isModerator,
   botHasPermission,

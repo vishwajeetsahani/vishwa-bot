@@ -93,10 +93,41 @@ class LeaderboardService {
 
     const embed = await buildLeaderboardEmbed(client, db, guildId, guild.name);
 
+    // v6.4: board follows the configured channel — if the stored board
+    // lives in a different channel, delete the stale board there so the
+    // server never ends up with two leaderboard boards.
+    const staleRecord = db.persistentPanels.get(guildId, PANEL_TYPE);
+    if (staleRecord && staleRecord.messageId && staleRecord.channelId && staleRecord.channelId !== channel.id) {
+      try {
+        const oldChannel = guild.channels.cache.get(staleRecord.channelId)
+          || await guild.channels.fetch(staleRecord.channelId).catch(() => null)
+          || client.channels.cache.get(staleRecord.channelId)
+          || await client.channels.fetch(staleRecord.channelId).catch(() => null);
+        const oldMsg = oldChannel && oldChannel.messages
+          ? await oldChannel.messages.fetch(staleRecord.messageId).catch(() => null) : null;
+        if (oldMsg) await oldMsg.delete().catch(() => null);
+      } catch (e) { /* best effort — stale board stays, new one still posts */ }
+    }
+
     const panelRecord = db.persistentPanels.get(guildId, PANEL_TYPE);
     let message = null;
     if (panelRecord && panelRecord.messageId) {
       message = await channel.messages.fetch(panelRecord.messageId).catch(() => null);
+    }
+
+    // v6.4: the stored message ID is lost when the live DB is wiped on
+    // redeploy — without this the board would post a DUPLICATE message
+    // on every boot (same defect class as the stat channels, fixed the
+    // same way). Adopt the board the bot already posted (pinned first,
+    // then recent messages, matched by bot author + embed title) and
+    // edit it in place instead of posting a new one.
+    if (!message) {
+      const { adoptPinnedBoard } = require('../../../utils/panelAdopt');
+      message = await adoptPinnedBoard(channel, client, 'Leaderboard');
+      if (message) {
+        db.persistentPanels.set(guildId, PANEL_TYPE, channel.id, message.id, '🟢 Active');
+        console.log(`[Leaderboard] Adopted existing board message ${message.id} in guild ${guildId}`);
+      }
     }
 
     try {

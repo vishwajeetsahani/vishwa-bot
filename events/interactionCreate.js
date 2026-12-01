@@ -5,7 +5,7 @@
  * -----------------------------------------------------------------------
  */
 
-const { bypassesAutomod } = require('../utils/permissions');
+const { bypassesAutomod, isAdmin } = require('../utils/permissions');
 const container = require('../utils/container');
 const { checkChannelLock, formatChannelMention } = require('../utils/channelLock');
 
@@ -193,6 +193,21 @@ module.exports = {
       } catch (lockErr) {
         // A lock failure must never break commands — log and continue.
         console.error('[InteractionCreate] Channel lock check failed:', lockErr.message);
+      }
+
+      // v6.4: admin-only setup gate. Commands flagged adminOnly (all
+      // setup commands) are for server admins ONLY — server owner, bot
+      // owner, or the Administrator permission. Manage Messages /
+      // Manage Guild alone are rejected, unlike the modOnly gate below
+      // (which deliberately lets moderators through for /ban etc.).
+      // Checked before modOnly so a moderator gets the admins-only reply.
+      if (command.adminOnly && !isAdmin(interaction.member)) {
+        await interaction.reply({
+          content: '🚫 This setup is for server admins only.',
+          ephemeral: true
+        });
+        console.log(`[Debug] Reply sent: admin-only setup denied for /${interaction.commandName}`);
+        return;
       }
 
       // Enforce moderator-only restriction where applicable
