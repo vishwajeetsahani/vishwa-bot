@@ -158,7 +158,7 @@ const { startApiServer } = require('./api');
       console.log(`[TRACE] Event Received: userLevelUp. guildId: ${guildId}, userId: ${userId}, oldLevel: ${oldLevel}, newLevel: ${newLevel}`);
       try {
         const { XpService } = require('./plugins/economy/services/XpService');
-        const result = await XpService.sendLevelUpNotification(guildId, userId, newLevel);
+        const result = await XpService.sendLevelUpNotification(guildId, userId, newLevel, oldLevel);
         if (result && result.success) {
           console.log(`[TRACE] Level-up announcement sent to channel ${result.channelId}`);
         } else if (result && result.deduped) {
@@ -168,10 +168,11 @@ const { startApiServer } = require('./api');
         }
 
         // Dispatch level rewards (Coins, Roles, Items, Badges) — once.
+        // oldLevel is passed so a jump of two levels pays both tiers.
         const guild = await resolveGuild(guildId);
         const user = await resolveUser(userId);
         if (guild && user) {
-          await XpService.processLevelUpRewards(guild, user, newLevel);
+          await XpService.processLevelUpRewards(guild, user, newLevel, oldLevel);
         }
       } catch (err) {
         console.log('[TRACE] Error in userLevelUp subscriber:', err);

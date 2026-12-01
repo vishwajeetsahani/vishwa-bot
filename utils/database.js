@@ -597,6 +597,16 @@ class SqlJsWrapper {
         FOREIGN KEY (guild_id) REFERENCES guild_configs(guild_id) ON DELETE CASCADE
       );
 
+      CREATE TABLE IF NOT EXISTS xp_level_rewards_granted (
+        guild_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        reward_id TEXT NOT NULL,
+        level INTEGER NOT NULL,
+        granted_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (guild_id, user_id, reward_id),
+        FOREIGN KEY (guild_id) REFERENCES guild_configs(guild_id) ON DELETE CASCADE
+      );
+
       CREATE TABLE IF NOT EXISTS xp_anti_farm_logs (
         log_id TEXT PRIMARY KEY NOT NULL,
         guild_id TEXT NOT NULL,
@@ -2977,6 +2987,32 @@ class XpLevelRewardsRepository {
   }
 }
 
+// Tracks which level rewards a member has already received, so a
+// re-fired level-up event (or a re-run of processLevelUpRewards) never
+// pays the same reward twice — coins especially are not idempotent.
+class XpLevelRewardsGrantedRepository {
+  constructor(db, configs) {
+    this.db = db;
+    this.configs = configs;
+  }
+
+  has(guildId, userId, rewardId) {
+    this.configs.get(guildId);
+    const row = this.db.prepare(
+      'SELECT 1 FROM xp_level_rewards_granted WHERE guild_id = ? AND user_id = ? AND reward_id = ?'
+    ).get(guildId, userId, rewardId);
+    return !!row;
+  }
+
+  mark(guildId, userId, rewardId, level) {
+    this.configs.get(guildId);
+    this.db.prepare(
+      'INSERT OR IGNORE INTO xp_level_rewards_granted (guild_id, user_id, reward_id, level) VALUES (?, ?, ?, ?)'
+    ).run(guildId, userId, rewardId, level);
+    return true;
+  }
+}
+
 class XpAntiFarmLogsRepository {
   constructor(db, configs) {
     this.db = db;
@@ -3123,6 +3159,7 @@ const xpSettings = new XpSettingsRepository(sqlite, configs);
 const xpIgnored = new XpIgnoredEntitiesRepository(sqlite, configs);
 const xpMultipliers = new XpMultipliersRepository(sqlite, configs);
 const xpLevelRewards = new XpLevelRewardsRepository(sqlite, configs);
+const xpLevelRewardsGranted = new XpLevelRewardsGrantedRepository(sqlite, configs);
 const xpAntiFarmLogs = new XpAntiFarmLogsRepository(sqlite, configs);
 const xpStats = new XpStatsRepository(sqlite, configs);
 
@@ -4430,6 +4467,7 @@ module.exports = {
   xpIgnored,
   xpMultipliers,
   xpLevelRewards,
+  xpLevelRewardsGranted,
   xpAntiFarmLogs,
   xpStats,
   statChannels,

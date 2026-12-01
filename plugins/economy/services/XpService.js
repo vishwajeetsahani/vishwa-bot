@@ -19,6 +19,7 @@ const db = require('../../../utils/database');
 const cache = require('../../../utils/cache');
 const container = require('../../../utils/container');
 const { EconomyService } = require('./EconomyService');
+const { LEVEL_PERK_GUILD_ID, LEVEL_PERK_LADDER, getTier } = require('../../../utils/levelPerkLadder');
 
 // In-memory buffer for user message history per guild (kept for similarity/duplicate checks & deletion rollbacks)
 // Key: `${guildId}:${userId}` -> Array of { id, content, timestamp, xpGranted, coinsGranted }
@@ -132,6 +133,45 @@ class XpService {
 
   removeLevelReward(guildId, id) {
     return db.xpLevelRewards.remove(guildId, id);
+  }
+
+  // -----------------------------------------------------------------------
+  // MLBB Rank Level-Perk Ladder (seeded on startup)
+  // -----------------------------------------------------------------------
+  // Inserts the 8 ladder tiers (role + coins each) into xp_level_rewards
+  // for the Vyntrix Plays guild if they are not already there. Idempotent:
+  // a second run finds the existing rows and inserts nothing. Only the
+  // guild that owns the rank roles gets seeded — the role IDs do not
+  // exist in any other guild.
+  ensureLevelPerkLadder(guildId) {
+    if (guildId !== LEVEL_PERK_GUILD_ID) return { seeded: 0, skipped: true };
+    const existing = db.xpLevelRewards.list(guildId);
+    const has = (level, rewardType) => existing.some(r => r.level === level && r.rewardType === rewardType);
+    let seeded = 0;
+    for (const tier of LEVEL_PERK_LADDER) {
+      if (!has(tier.level, 'role')) {
+        db.xpLevelRewards.add(guildId, {
+          level: tier.level,
+          rewardType: 'role',
+          rewardValue: tier.roleId,
+          description: `Rank role: ${tier.rank}`,
+        });
+        seeded++;
+      }
+      if (!has(tier.level, 'coins')) {
+        db.xpLevelRewards.add(guildId, {
+          level: tier.level,
+          rewardType: 'coins',
+          rewardValue: String(tier.coins),
+          description: `Level ${tier.level} coin bonus`,
+        });
+        seeded++;
+      }
+    }
+    if (seeded > 0) {
+      console.log(`[XpService] Seeded ${seeded} level-perk ladder reward(s) for guild ${guildId}`);
+    }
+    return { seeded, skipped: false };
   }
 
   // -----------------------------------------------------------------------
@@ -473,41 +513,56 @@ class XpService {
   // Level Up Reward Execution
   // -----------------------------------------------------------------------
 
-  async processLevelUpRewards(guild, user, newLevel) {
-    if (!guild || !user || !newLevel) return;
+  // Grants the rewards for EVERY level crossed (oldLevel, newLevel] —
+  // a single big XP gain that jumps two levels pays both tiers, not just
+  // the final one. Each (user, reward) is granted at most once ever
+  // (xp_level_rewards_granted), so a re-fired event never double-pays.
+  async processLevelUpRewards(guild, user, newLevel, oldLevel) {
+    if (!guild || !user || !newLevel) return [];
 
     try {
       const guildId = guild.id;
-      const rewards = db.xpLevelRewards.list(guildId).filter(r => r.level === newLevel);
-      if (rewards.length === 0) return;
+      const fromLevel = (typeof oldLevel === 'number' && oldLevel >= 0) ? oldLevel : newLevel - 1;
+      const rewards = db.xpLevelRewards.list(guildId)
+        .filter(r => r.level > fromLevel && r.level <= newLevel)
+        .sort((a, b) => a.level - b.level);
+      if (rewards.length === 0) return [];
 
       const member = await guild.members.fetch(user.id).catch(() => null);
+      const granted = [];
 
       for (const reward of rewards) {
         try {
+          if (db.xpLevelRewardsGranted.has(guildId, user.id, reward.id)) {
+            continue; // already paid for this tier — never pay twice
+          }
           switch (reward.rewardType) {
             case 'coins': {
               const amount = parseInt(reward.rewardValue) || 0;
               if (amount > 0) {
-                EconomyService.addCoins(guildId, user.id, amount, 'LEVEL_REWARD', `Reached Level ${newLevel}`);
+                EconomyService.addCoins(guildId, user.id, amount, 'LEVEL_REWARD', `Reached Level ${reward.level}`);
+                granted.push(reward);
               }
               break;
             }
             case 'role': {
               if (member && reward.rewardValue) {
                 await member.roles.add(reward.rewardValue).catch(() => null);
+                granted.push(reward);
               }
               break;
             }
             case 'item': {
               if (reward.rewardValue) {
                 db.inventory.addItem(guildId, user.id, reward.rewardValue, 1);
+                granted.push(reward);
               }
               break;
             }
             case 'badge': {
               if (reward.rewardValue) {
                 db.achievements.add(guildId, user.id, reward.rewardValue);
+                granted.push(reward);
               }
               break;
             }
@@ -516,13 +571,66 @@ class XpService {
               break;
             }
           }
+          // Mark as granted after the attempt (role adds are best-effort:
+          // a missing role must not leave the row retryable forever).
+          if (granted.includes(reward)) {
+            db.xpLevelRewardsGranted.mark(guildId, user.id, reward.id, reward.level);
+          }
         } catch (rErr) {
           console.error(`[XpService LevelUpReward] Error processing reward ${reward.id}:`, rErr);
         }
       }
+      return granted;
     } catch (err) {
       console.error('[XpService processLevelUpRewards] Error:', err);
+      return [];
     }
+  }
+
+  // Builds the "what you won" lines for the level-up announcement, one
+  // line per level crossed: custom rank emoji (falls back to the Unicode
+  // animal emoji), the rank role name, and the coin bonus.
+  _formatLevelRewardLines(guild, guildId, oldLevel, newLevel) {
+    const fromLevel = (typeof oldLevel === 'number' && oldLevel >= 0) ? oldLevel : newLevel - 1;
+    const rewards = db.xpLevelRewards.list(guildId)
+      .filter(r => r.level > fromLevel && r.level <= newLevel)
+      .sort((a, b) => a.level - b.level);
+    if (rewards.length === 0) return '';
+
+    const byLevel = new Map();
+    for (const r of rewards) {
+      if (!byLevel.has(r.level)) byLevel.set(r.level, []);
+      byLevel.get(r.level).push(r);
+    }
+
+    const lines = [];
+    for (const [level, levelRewards] of [...byLevel.entries()].sort((a, b) => a[0] - b[0])) {
+      const tier = getTier(level);
+      let emoji = tier ? tier.unicodeEmoji : '🎁';
+      if (tier && guild && guild.emojis && guild.emojis.cache) {
+        const custom = guild.emojis.cache.find(e => e.name === tier.customEmojiName);
+        if (custom) emoji = `<:${custom.name}:${custom.id}>`;
+      }
+      const parts = [];
+      const roleReward = levelRewards.find(r => r.rewardType === 'role');
+      if (roleReward) {
+        let roleName = tier ? tier.rank : null;
+        if (guild && guild.roles && guild.roles.cache) {
+          const role = guild.roles.cache.get(roleReward.rewardValue);
+          if (role) roleName = role.name;
+        }
+        if (roleName) parts.push(`**${roleName}** role`);
+      }
+      const coinReward = levelRewards.find(r => r.rewardType === 'coins');
+      if (coinReward) {
+        const amount = parseInt(coinReward.rewardValue) || 0;
+        if (amount > 0) parts.push(`+${amount} coins`);
+      }
+      if (parts.length > 0) {
+        lines.push(`${emoji} **Level ${level} reward:** ${parts.join(' + ')}`);
+      }
+    }
+    return lines.length > 0 ? `\n\n🎁 **Level rewards:**\n${lines.join('\n')}` : '';
   }
 
   // -----------------------------------------------------------------------
@@ -561,7 +669,7 @@ class XpService {
     return text;
   }
 
-  async sendLevelUpNotification(guildId, userId, newLevel) {
+  async sendLevelUpNotification(guildId, userId, newLevel, oldLevel) {
     try {
       const settings = db.xpSettings.get(guildId);
       if (!settings || !settings.enableLevelUpNotifications) return;
@@ -646,6 +754,11 @@ class XpService {
         serverName
       });
 
+      // Name what the member won, so the level-up post is also the
+      // reward announcement (previously it never mentioned the reward).
+      const rewardText = this._formatLevelRewardLines(guild, guildId, oldLevel, newLevel);
+      if (rewardText) formattedText += rewardText;
+
       if (settings.levelUpSendAsEmbed) {
         const { EmbedBuilder } = require('discord.js');
         const colorHex = settings.levelUpEmbedColor || '#5865F2';
@@ -680,6 +793,10 @@ class XpService {
         }
         await channel.send({ content });
       }
+
+      // v6.9: report success (previously this fell off the end returning
+      // undefined, so the subscriber logged every sent post as "skipped").
+      return { success: true, channelId: levelUpChannelId };
     } catch (err) {
       console.error('[XpService sendLevelUpNotification] Error:', err);
     }

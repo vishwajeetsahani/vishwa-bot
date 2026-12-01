@@ -30,6 +30,8 @@
  *   7. (v6.3) Raise guild verification level to HIGH.
  *   8. (v6.3) Ensure the persistent verify panel exists.
  *   9. (v6.3) Resolve #admin-log as the log channel if none set.
+ *   10. (v6.9) Seed the MLBB-rank level-perk ladder (8 tiers, role +
+ *       coins) into xp_level_rewards if missing.
  * Nothing here needs a setup command or a dashboard toggle.
  * -----------------------------------------------------------------------
  */
@@ -156,6 +158,18 @@ async function runStartupSync(client) {
       }
     } catch (err) {
       console.error(`[StartupSync] Log channel resolve failed for guild ${guildId}:`, err.message);
+    }
+
+    // 10. Level-perk ladder: seed the 8 MLBB-rank tiers (role + coins)
+    //     into xp_level_rewards if missing — idempotent, so a DB wipe
+    //     re-seeds the ladder on the next boot.
+    try {
+      const { XpService } = require('../plugins/economy/services/XpService');
+      if (XpService && typeof XpService.ensureLevelPerkLadder === 'function') {
+        XpService.ensureLevelPerkLadder(guildId);
+      }
+    } catch (err) {
+      console.error(`[StartupSync] Level-perk ladder seed failed for guild ${guildId}:`, err.message);
     }
 
     console.log(`[StartupSync] Guild ${guild.name || guildId}: shop seeded, boards refreshed, leaderboard + stat pack checked.`);
