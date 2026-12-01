@@ -52,7 +52,7 @@ module.exports = {
       // ---------------------------------------------------------------
       // VERIFY CHANNEL: instant mute (v6.5)
       // #verify is verify-only — anyone who chats there gets their
-      // message deleted and a 2-minute timeout. This applies to
+      // message deleted and a 10-minute timeout. This applies to
       // EVERYONE except the automod bypasses (owner / admins /
       // Manage Messages), including already-verified members: the
       // channel is for the Verify button only, not for chatting.
@@ -121,11 +121,11 @@ module.exports = {
   }
 };
 
-const VERIFY_MUTE_MS = 2 * 60 * 1000; // 2 minutes
+const VERIFY_MUTE_MS = 10 * 60 * 1000; // 10 minutes
 
 /**
  * Instant mute for chatting in the verify channel (v6.5).
- * Deletes the message, times the member out for 2 minutes, posts a
+ * Deletes the message, times the member out for 10 minutes, posts a
  * short warning (visible 60s), and logs to #admin-log. If the bot
  * lacks the Moderate Members permission (or the timeout fails for
  * any other reason), the message is still deleted and the failure is
@@ -156,7 +156,7 @@ async function handleVerifyChannelMute(message) {
   try {
     const warningMsg = await message.channel.send(
       timedOut
-        ? `${message.author}, this channel is for verification only — you have been muted for 2 minutes. Click ✅ Verify Me instead.`
+        ? `${message.author}, this channel is for verification only — you have been muted for 10 minutes. Click ✅ Verify Me instead.`
         : `${message.author}, this channel is for verification only — your message was deleted. Click ✅ Verify Me instead.`
     );
     setTimeout(() => warningMsg.delete().catch(() => {}), AUTOMOD_WARNING_LIFETIME);
@@ -168,7 +168,7 @@ async function handleVerifyChannelMute(message) {
     await sendLog(message.guild, {
       type: 'automod',
       title: '🔇 Verify Channel Mute',
-      description: `**User:** ${message.author.tag} (${message.author.id})\n**Channel:** #${message.channel.name}\n**Action:** message deleted, ${timedOut ? 'timed out for 2 minutes' : 'timeout NOT applied (bot lacks Moderate Members permission)'}`,
+      description: `**User:** ${message.author.tag} (${message.author.id})\n**Channel:** #${message.channel.name}\n**Action:** message deleted, ${timedOut ? 'timed out for 10 minutes' : 'timeout NOT applied (bot lacks Moderate Members permission)'}`,
       user: message.author
     });
   } catch (err) {

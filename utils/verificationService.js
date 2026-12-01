@@ -142,7 +142,7 @@ async function ensureVerifyPanel(client, guild) {
       `Before you can see the other channels, please verify that you are a real person:\n\n` +
       `**1.** Click the **✅ Verify Me** button below.\n` +
       `**2.** Your Discord account must have a **verified email** — if it doesn't, Discord will not let you in. Verify your email in Discord Settings first, then click Verify again.\n\n` +
-      `⚠️ **Do not chat here** — click ✅ Verify Me below to verify. Anyone who sends a message in this channel will be instantly muted for 2 minutes.\n\n` +
+      `⚠️ **Do not chat here** — click ✅ Verify Me below to verify. Anyone who sends a message in this channel will be instantly muted for 10 minutes.\n\n` +
       `Once verified you will get access to the whole server. Enjoy! 🎮`
     )
     .setFooter({ text: 'Vyntrix Plays MLBB • Verification • Vishwa Bot' })
