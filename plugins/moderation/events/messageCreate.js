@@ -15,8 +15,11 @@
  * -----------------------------------------------------------------------
  */
 
+const { PermissionFlagsBits } = require('discord.js');
 const { configs } = require('../../../utils/database');
 const { bypassesAutomod } = require('../../../utils/permissions');
+const { normalizeChannelName } = require('../../../utils/channelLock');
+const { sendLog } = require('../../../utils/logger');
 const {
   containsDiscordInvite,
   containsLink,
@@ -45,6 +48,25 @@ module.exports = {
       if (!member) return;
 
       const isExempt = bypassesAutomod(member);
+
+      // ---------------------------------------------------------------
+      // VERIFY CHANNEL: instant mute (v6.5)
+      // #verify is verify-only — anyone who chats there gets their
+      // message deleted and a 10-minute timeout. This applies to
+      // EVERYONE except the automod bypasses (owner / admins /
+      // Manage Messages), including already-verified members: the
+      // channel is for the Verify button only, not for chatting.
+      // Matched by the stored verify channel ID (set when the panel
+      // is posted) OR by normalized channel name, so a stylised name
+      // like "✅┃𝖛𝖊𝖗𝖎𝖋𝖞" still matches "verify".
+      // ---------------------------------------------------------------
+      const verifyChannelId = config.verifyChannel || null;
+      const inVerifyChannel = (verifyChannelId && message.channel.id === verifyChannelId)
+        || (message.channel && typeof message.channel.name === 'string' && normalizeChannelName(message.channel.name) === 'verify');
+      if (!isExempt && inVerifyChannel) {
+        await handleVerifyChannelMute(message);
+        return;
+      }
 
       // ---------------------------------------------------------------
       // AUTOMOD: Anti-Invite
@@ -98,6 +120,61 @@ module.exports = {
     }
   }
 };
+
+const VERIFY_MUTE_MS = 10 * 60 * 1000; // 10 minutes
+
+/**
+ * Instant mute for chatting in the verify channel (v6.5).
+ * Deletes the message, times the member out for 10 minutes, posts a
+ * short warning (visible 60s), and logs to #admin-log. If the bot
+ * lacks the Moderate Members permission (or the timeout fails for
+ * any other reason), the message is still deleted and the failure is
+ * logged — the handler never crashes the bot.
+ */
+async function handleVerifyChannelMute(message) {
+  try {
+    if (message.deletable) await message.delete();
+  } catch (err) {
+    console.error('[VerifyMute] Failed to delete message:', err.message);
+  }
+
+  let timedOut = false;
+  try {
+    const me = message.guild.members.me;
+    const canTimeout = me && me.permissions && typeof me.permissions.has === 'function'
+      && me.permissions.has(PermissionFlagsBits.ModerateMembers);
+    if (!canTimeout) {
+      console.warn('[VerifyMute] Bot lacks Moderate Members permission — message deleted but timeout not applied. Give the bot the "Timeout Members" permission.');
+    } else if (message.member && typeof message.member.timeout === 'function') {
+      await message.member.timeout(VERIFY_MUTE_MS, 'Chatting in the verify channel — verify only, no messages');
+      timedOut = true;
+    }
+  } catch (err) {
+    console.error('[VerifyMute] Failed to timeout member:', err.message);
+  }
+
+  try {
+    const warningMsg = await message.channel.send(
+      timedOut
+        ? `${message.author}, this channel is for verification only — you have been muted for 10 minutes. Click ✅ Verify Me instead.`
+        : `${message.author}, this channel is for verification only — your message was deleted. Click ✅ Verify Me instead.`
+    );
+    setTimeout(() => warningMsg.delete().catch(() => {}), AUTOMOD_WARNING_LIFETIME);
+  } catch (err) {
+    console.error('[VerifyMute] Failed to send warning alert:', err.message);
+  }
+
+  try {
+    await sendLog(message.guild, {
+      type: 'automod',
+      title: '🔇 Verify Channel Mute',
+      description: `**User:** ${message.author.tag} (${message.author.id})\n**Channel:** #${message.channel.name}\n**Action:** message deleted, ${timedOut ? 'timed out for 10 minutes' : 'timeout NOT applied (bot lacks Moderate Members permission)'}`,
+      user: message.author
+    });
+  } catch (err) {
+    console.error('[VerifyMute] Failed to log:', err.message);
+  }
+}
 
 /**
  * Deletes message, sends in-channel alert (visible 60s), issues warn
