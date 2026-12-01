@@ -1,7 +1,7 @@
 /**
  * youtubeNotifier.js
  * -----------------------------------------------------------------------
- * YouTube auto-notifier (v6.11).
+ * YouTube auto-notifier (v6.11, fancy embed v6.14).
  *
  * Polls the @vyntrixplays YouTube channel's public RSS feed every
  * 15 minutes and posts new videos to the channel named `youtube`
@@ -23,9 +23,15 @@
  * -----------------------------------------------------------------------
  */
 
-const { EmbedBuilder } = require('discord.js');
+const { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder } = require('discord.js');
 const db = require('./database');
 const { findChannelByName } = require('./channelLock');
+const { findRoleByName } = require('./reactionRoles');
+
+// The role whose members get pinged on every new upload. Resolved by
+// NAME at runtime (normalised) — never hardcoded; missing role = post
+// without the mention, never crash.
+const YOUTUBE_PING_ROLE_NAME = '🎬 YouTube Ping';
 
 // Verified 2026-12-01: @vyntrixplays, "Vyntrix Plays MLBB".
 const YOUTUBE_CHANNEL_ID = 'UCk7KTYHqUTSG0k2BR8bdI6A';
@@ -102,7 +108,9 @@ async function fetchFeedXml() {
 }
 
 /**
- * Build the "new video" embed.
+ * Build the "new video" embed — fancier than the plain v6.11 version:
+ * red, big thumbnail, channel field, and a "New video from Vyntrix
+ * Plays MLBB" line in the description.
  * @param {{videoId:string, title:string, url:string, publishedAt:string|null, thumbnail:string|null}} video
  * @returns {EmbedBuilder}
  */
@@ -111,15 +119,61 @@ function buildVideoEmbed(video) {
     .setColor(EMBED_COLOR)
     .setTitle(video.title || 'New video')
     .setURL(video.url)
-    .setDescription(`🎬 **New video is out — watch it now!**\n[▶ Watch on YouTube](${video.url})`)
-    .setAuthor({ name: YOUTUBE_CHANNEL_NAME })
-    .setFooter({ text: 'Vyntrix Plays MLBB • YouTube' });
+    .setDescription(
+      `🎬 **New video from Vyntrix Plays MLBB is out!**\n` +
+      `Fresh MLBB leaks, guides & event news — don't miss it! 👀\n\n` +
+      `[▶ Watch on YouTube](${video.url})`
+    )
+    .setAuthor({ name: `▶ ${YOUTUBE_CHANNEL_NAME}` })
+    .addFields(
+      { name: '📺 Channel', value: YOUTUBE_CHANNEL_NAME, inline: true },
+      { name: '🔔 Never miss a video', value: 'React in #role-pick to get the YouTube Ping role!', inline: true }
+    )
+    .setFooter({ text: 'Vyntrix Plays MLBB • New upload • MLBB Advance Server, guides & free skins' });
   if (video.publishedAt) {
     const ts = Date.parse(video.publishedAt);
     if (!Number.isNaN(ts)) embed.setTimestamp(new Date(ts));
   }
   if (video.thumbnail) embed.setImage(video.thumbnail);
   return embed;
+}
+
+/**
+ * Build the "▶️ Watch Now" link button row for a video.
+ * @param {{url:string}} video
+ * @returns {ActionRowBuilder[]}
+ */
+function buildVideoComponents(video) {
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setLabel('▶️ Watch Now')
+      .setStyle(ButtonStyle.Link)
+      .setURL(video.url)
+  );
+  return [row];
+}
+
+/**
+ * Build the full message payload for one video in one guild: the
+ * YouTube Ping role mention (when the role exists), the fancy embed,
+ * and the Watch Now button — one message per video, no spam.
+ * @param {import('discord.js').Guild} guild
+ * @param {{videoId:string, title:string, url:string, publishedAt:string|null, thumbnail:string|null}} video
+ * @returns {{content:string, embeds:EmbedBuilder[], components:ActionRowBuilder[]}}
+ */
+function buildVideoMessage(guild, video) {
+  let content = '🎬 **New video just dropped!**';
+  try {
+    const pingRole = findRoleByName(guild, YOUTUBE_PING_ROLE_NAME);
+    if (pingRole) content = `<@&${pingRole.id}> 🎬 **New video just dropped!**`;
+  } catch (err) {
+    console.warn(`[YouTube] Could not resolve ping role "${YOUTUBE_PING_ROLE_NAME}":`, err.message);
+  }
+  return {
+    content,
+    embeds: [buildVideoEmbed(video)],
+    components: buildVideoComponents(video)
+  };
 }
 
 /**
@@ -143,7 +197,6 @@ function findTargetChannel(guild) {
  * @returns {Promise<boolean>}
  */
 async function postVideoToGuilds(client, video) {
-  const embed = buildVideoEmbed(video);
   let postedAnywhere = false;
   for (const [, guild] of client.guilds.cache) {
     try {
@@ -152,7 +205,7 @@ async function postVideoToGuilds(client, video) {
         console.warn(`[YouTube] No #youtube or #updates channel in "${guild.name}", skipping video ${video.videoId} there.`);
         continue;
       }
-      await channel.send({ embeds: [embed] });
+      await channel.send(buildVideoMessage(guild, video));
       postedAnywhere = true;
     } catch (err) {
       console.error(`[YouTube] Failed to post video ${video.videoId} in "${guild.name}":`, err.message);
@@ -277,6 +330,8 @@ module.exports = {
   parseFeed,
   fetchFeedXml,
   buildVideoEmbed,
+  buildVideoComponents,
+  buildVideoMessage,
   findTargetChannel,
   newestVideo,
   postVideoToGuilds,
