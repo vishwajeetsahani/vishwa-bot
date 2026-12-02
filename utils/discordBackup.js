@@ -47,6 +47,12 @@
  * first — otherwise the next boot will restore the latest one. The bot
  * never deletes the channel itself.
  *
+ * v6.25 adds manual controls on top of the automatic system (see
+ * §32): an admin-only /backup command with `now` (upload immediately)
+ * and `status` (what is backed up, when the next upload is due).
+ * Both reuse the same upload/status functions below — no second
+ * upload path, no second copy of the verify logic.
+ *
  * Env: VISHWA_BACKUP_GUILD_ID (optional) pins which guild holds the
  * backup channel; otherwise the guild with the most members is used.
  * -----------------------------------------------------------------------
@@ -69,6 +75,7 @@ const scheduler = require('./scheduler');
 const WORKSPACE_DIR = path.join(__dirname, '..');
 const DATA_DIR = path.join(WORKSPACE_DIR, 'data');
 const DB_PATH = path.join(DATA_DIR, 'vishwa.db');
+const BACKUP_DIR = path.join(WORKSPACE_DIR, 'backups'); // local 6h backups (utils/backupManager.js)
 const BACKUP_CHANNEL_NAME = 'vishwa-backups';
 const BACKUP_CHANNEL_DISPLAY = '🔒┃vishwa-backups';
 const BACKUP_MARKER = '🗄️ VISHWA-DB-BACKUP';
@@ -79,6 +86,11 @@ const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024; // Discord bot upload limit
 let cachedChannelId = null;
 let lastUploadedSha = null;
 let uploadInFlight = false;
+// v6.25: last upload attempt (any reason: hourly / shutdown / manual),
+// so /backup status can say what happened last. Never null after the
+// first upload attempt; the authoritative "last backup" still comes
+// from the backup channel history, not from this.
+let lastUploadAttempt = null;
 
 // Test seam: lets the harness inject a fake REST client. Production
 // always uses the real one.
@@ -394,7 +406,7 @@ async function pruneOldBackups(channel, keepMessageIds = []) {
 }
 
 /** One upload cycle. Never throws — returns a result object. */
-async function uploadBackup(client, reason = 'hourly') {
+async function uploadBackupInternal(client, reason = 'hourly') {
   if (uploadInFlight) return { ok: false, reason: 'already-running' };
   uploadInFlight = true;
   try {
@@ -464,6 +476,128 @@ async function uploadNow(client, timeoutMs = 8000) {
   }
 }
 
+/**
+ * Public upload entry point (v6.22 hourly/shutdown, v6.25 manual
+ * /backup now). Same path, same message format, same pruning —
+ * the wrapper only records the attempt for /backup status.
+ * Never throws — returns a result object.
+ */
+async function uploadBackup(client, reason = 'hourly') {
+  const attempt = { at: new Date(), ok: false, reason: 'unknown', bytes: null, sha: null };
+  try {
+    const result = await uploadBackupInternal(client, reason);
+    attempt.ok = !!result.ok;
+    attempt.reason = result.reason || (result.ok ? 'ok' : 'unknown');
+    attempt.bytes = result.bytes || null;
+    attempt.sha = result.sha || null;
+    return result;
+  } catch (err) {
+    attempt.ok = false;
+    attempt.reason = `error:${err.message}`;
+    return { ok: false, reason: `error:${err.message}` };
+  } finally {
+    lastUploadAttempt = attempt;
+  }
+}
+
+// ---------------------------------------------------------------------
+// STATUS (v6.25 — /backup status; read-only, never creates anything)
+// ---------------------------------------------------------------------
+
+/**
+ * Find the backup channel WITHOUT creating it (status must not have
+ * side effects). Returns { channel, isFallback, guild } or null when
+ * neither the dedicated channel nor the #admin-log fallback exists.
+ * The guild is included so /backup status can say WHICH server the
+ * backups live in — pickTargetGuild() picks the biggest guild when
+ * VISHWA_BACKUP_GUILD_ID is not set, and that is not always the
+ * user's own server (2 Dec 2026: the bot is in 3 guilds and
+ * Vyntrix Plays has only 4 members).
+ */
+async function resolveBackupChannel(client) {
+  const guild = pickTargetGuild(client);
+  if (!guild) return null;
+  try { await guild.channels.fetch(); } catch { /* cache may be enough */ }
+  const dedicated = findChannelByName(guild, BACKUP_CHANNEL_NAME);
+  if (dedicated) return { channel: dedicated, isFallback: false, guild };
+  const adminLog = findChannelByName(guild, 'admin-log');
+  if (adminLog) return { channel: adminLog, isFallback: true, guild };
+  return null;
+}
+
+/** Newest local 6h backup file (utils/backupManager.js rotation). */
+function getLocalBackupStatus() {
+  try {
+    if (!fs.existsSync(BACKUP_DIR)) {
+      return { exists: false, count: 0, newestAt: null, newestName: null, newestBytes: null };
+    }
+    const files = fs.readdirSync(BACKUP_DIR)
+      .filter((f) => f.endsWith('.db'))
+      .map((f) => {
+        const st = fs.statSync(path.join(BACKUP_DIR, f));
+        return { name: f, mtime: st.mtime, size: st.size };
+      })
+      .sort((a, b) => b.mtime - a.mtime);
+    if (files.length === 0) {
+      return { exists: true, count: 0, newestAt: null, newestName: null, newestBytes: null };
+    }
+    return { exists: true, count: files.length, newestAt: files[0].mtime, newestName: files[0].name, newestBytes: files[0].size };
+  } catch (err) {
+    return { exists: false, count: 0, newestAt: null, newestName: null, newestBytes: null, error: err.message };
+  }
+}
+
+/** When the hourly 'discord-db-backup' worker is next due, or null. */
+function getNextUploadDue(now = new Date()) {
+  try {
+    const job = scheduler.list().find((j) => j.name === 'discord-db-backup');
+    if (!job || !job.intervalMs) return null;
+    const created = new Date(job.createdAt).getTime();
+    const interval = job.intervalMs;
+    if (!Number.isFinite(created) || interval <= 0) return null;
+    const next = created + (Math.floor((now.getTime() - created) / interval) + 1) * interval;
+    return new Date(next);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Everything /backup status reports, in one object. Read-only: it
+ * never creates the channel and never uploads anything.
+ * lastBackup comes from the backup channel history (authoritative);
+ * lastAttempt is the in-memory record of the most recent upload
+ * attempt (hourly, shutdown or manual).
+ */
+async function getBackupStatus(client) {
+  const local = getLocalBackupStatus();
+  const nextDue = getNextUploadDue();
+  const base = { local, nextDue, lastAttempt: lastUploadAttempt };
+  if (!client || typeof client.isReady !== 'function' || !client.isReady()) {
+    return { ...base, enabled: false, reason: 'client-not-ready', channelName: null, isFallback: false, lastBackup: null, keptCount: 0 };
+  }
+  const resolved = await resolveBackupChannel(client);
+  if (!resolved) {
+    return { ...base, enabled: false, reason: 'no-channel', channelName: null, isFallback: false, lastBackup: null, keptCount: 0 };
+  }
+  const { channel, isFallback, guild } = resolved;
+  const latest = await latestBackupMessage(channel);
+  let lastBackup = null;
+  let keptCount = 0;
+  if (latest) {
+    keptCount = latest.all.length;
+    const msg = latest.message;
+    const sizeMatch = msg.content.match(/(\d[\d,]*)\s+bytes/);
+    let size = sizeMatch ? parseInt(sizeMatch[1].replace(/,/g, ''), 10) : null;
+    if (size === null && msg.attachments) {
+      const first = Array.from(msg.attachments.values())[0];
+      if (first && typeof first.size === 'number') size = first.size;
+    }
+    lastBackup = { time: new Date(msg.createdTimestamp), bytes: size, sha: latest.sha, messageId: msg.id };
+  }
+  return { ...base, enabled: true, reason: 'ok', channelName: channel.name, channelId: channel.id, isFallback, guildName: guild ? guild.name : null, guildId: guild ? guild.id : null, lastBackup, keptCount };
+}
+
 function startSchedulerWorker(client) {
   scheduler.schedule('discord-db-backup', UPLOAD_INTERVAL_MS, () => {
     uploadBackup(client, 'hourly').catch((err) => {
@@ -479,6 +613,10 @@ module.exports = {
   uploadNow,
   startSchedulerWorker,
   ensureBackupChannel,
+  resolveBackupChannel,
+  getBackupStatus,
+  getLocalBackupStatus,
+  getNextUploadDue,
   localDbStatus,
   verifyDbBuffer,
   localDbHasRealData,
@@ -487,5 +625,5 @@ module.exports = {
   KEEP_BACKUPS,
   UPLOAD_INTERVAL_MS,
   _setRestFactory(fn) { restFactory = fn; },
-  _resetForTests() { cachedChannelId = null; lastUploadedSha = null; uploadInFlight = false; },
+  _resetForTests() { cachedChannelId = null; lastUploadedSha = null; uploadInFlight = false; lastUploadAttempt = null; },
 };
