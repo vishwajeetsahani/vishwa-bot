@@ -1,8 +1,14 @@
 const { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder } = require('discord.js');
 const container = require('../../../utils/container');
-const enforceEconomyManager = require('../middleware');
+const enforceEconomyManager = require('../middleware').enforceEconomyManager;
 const eventBus = require('../../../utils/eventBus');
 const currencyService = require('../../../utils/currencyService');
+
+// v6.20: sane per-command cap for admin coin grants — the service-level
+// max is 999 trillion, so a typo (e.g. an extra zero) used to be able to
+// destroy the economy. 1,000,000 coins = 100 diamonds, far above any
+// legitimate grant; larger grants can be repeated.
+const ADMIN_COIN_CAP = 1000000;
 
 module.exports = {
   data: new SlashCommandBuilder()
@@ -12,21 +18,21 @@ module.exports = {
       sub.setName('add')
         .setDescription('Add coins to a user.')
         .addUserOption(option => option.setName('user').setDescription('The target user').setRequired(true))
-        .addIntegerOption(option => option.setName('amount').setDescription('The amount of coins to add').setRequired(true).setMinValue(1))
+        .addIntegerOption(option => option.setName('amount').setDescription('The amount of coins to add (max 1,000,000)').setRequired(true).setMinValue(1).setMaxValue(ADMIN_COIN_CAP))
         .addStringOption(option => option.setName('reason').setDescription('The reason for adding coins').setRequired(false))
     )
     .addSubcommand(sub =>
       sub.setName('remove')
         .setDescription('Remove coins from a user.')
         .addUserOption(option => option.setName('user').setDescription('The target user').setRequired(true))
-        .addIntegerOption(option => option.setName('amount').setDescription('The amount of coins to remove').setRequired(true).setMinValue(1))
+        .addIntegerOption(option => option.setName('amount').setDescription('The amount of coins to remove (max 1,000,000)').setRequired(true).setMinValue(1).setMaxValue(ADMIN_COIN_CAP))
         .addStringOption(option => option.setName('reason').setDescription('The reason for removing coins').setRequired(false))
     )
     .addSubcommand(sub =>
       sub.setName('set')
         .setDescription("Set a user's wallet coins.")
         .addUserOption(option => option.setName('user').setDescription('The target user').setRequired(true))
-        .addIntegerOption(option => option.setName('amount').setDescription('The coin amount to set').setRequired(true).setMinValue(0))
+        .addIntegerOption(option => option.setName('amount').setDescription('The coin amount to set (max 1,000,000)').setRequired(true).setMinValue(0).setMaxValue(ADMIN_COIN_CAP))
         .addStringOption(option => option.setName('reason').setDescription('The reason for setting coins').setRequired(false))
     )
     .addSubcommand(sub =>
@@ -104,6 +110,16 @@ module.exports = {
           targetId: targetUser.id,
           context: { reward: `Added ${currencyService.format(guildId, amount)}. Reason: ${reason}` }
         });
+
+        // v6.20: tell the recipient — previously only the admin saw the
+        // grant. Best effort: closed DMs just skip it.
+        try {
+          await targetUser.send(
+            `💰 An admin gave you **${currencyService.format(guildId, amount)}** in **${interaction.guild?.name || 'the server'}**` +
+            (reason && reason !== 'No reason provided' ? ` — ${reason}` : '') +
+            `. Your new balance is **${currencyService.format(guildId, newValue)}**.`
+          );
+        } catch (e) { /* DMs closed — the grant itself already succeeded */ }
 
         return interaction.editReply({ embeds: [embed] });
       }

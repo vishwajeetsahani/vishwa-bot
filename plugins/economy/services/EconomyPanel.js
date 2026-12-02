@@ -23,7 +23,14 @@ class EconomyPanel {
     return container.has('client') ? container.resolve('client') : null;
   }
 
-  async sendOrUpdatePanel(guildId, targetChannelId = null) {
+  /**
+   * @param {string} guildId
+   * @param {string|null} [targetChannelId=null]
+   * @param {boolean} [forceNew=false] v6.19: when true, always post a
+   *   brand-new board message instead of editing the existing one
+   *   (used by the 2-hour board repost).
+   */
+  async sendOrUpdatePanel(guildId, targetChannelId = null, forceNew = false) {
     const db = this.getDb();
     const client = this.getClient();
     if (!client) return;
@@ -164,7 +171,7 @@ class EconomyPanel {
     }
 
     try {
-      if (message) {
+      if (message && !forceNew) {
         await message.edit({ embeds: [embed], components: [row1, row2] });
         db.persistentPanels.set(guildId, 'economy', channelId, message.id, '🟢 Active');
       } else {
@@ -175,6 +182,48 @@ class EconomyPanel {
       console.error('[EconomyPanel] Error sending/editing economy panel message:', err);
       db.persistentPanels.set(guildId, 'economy', channelId, null, '🔴 Missing');
     }
+  }
+
+  /**
+   * v6.19: repost the Economy Board FRESH — post a brand-new board
+   * message (forceNew), pin it, then delete the previous board
+   * message(s) via deleteDuplicateBoards. Post-first ordering is
+   * deliberate: if the send fails, the old board stays in place and
+   * the repost simply retries on the next sweep. Returns the new
+   * message, or null when it could not post.
+   * @param {string} guildId
+   * @returns {Promise<import('discord.js').Message|null>}
+   */
+  async repostBoard(guildId) {
+    const db = this.getDb();
+    const client = this.getClient();
+    if (!client) return null;
+
+    const before = db.persistentPanels.get(guildId, 'economy');
+    const beforeId = before ? before.messageId : null;
+    await this.sendOrUpdatePanel(guildId, null, true);
+    const after = db.persistentPanels.get(guildId, 'economy');
+    const newId = after ? after.messageId : null;
+    if (!newId || newId === beforeId) {
+      console.warn(`[EconomyPanel] Board repost did not produce a new message in guild ${guildId} — keeping the old board.`);
+      return null;
+    }
+
+    const channel = client.channels.cache.get(after.channelId)
+      || await client.channels.fetch(after.channelId).catch(() => null);
+    if (!channel) return null;
+    const newMsg = await channel.messages.fetch(newId).catch(() => null);
+    if (!newMsg) return null;
+    try { await newMsg.pin().catch(() => null); } catch (e) { /* pin is best effort */ }
+
+    try {
+      const { deleteDuplicateBoards } = require('../../../utils/panelAdopt');
+      await deleteDuplicateBoards(channel, client, '🏦 Server Economy Board', newMsg.id);
+    } catch (e) {
+      console.warn(`[EconomyPanel] Post-repost duplicate cleanup failed for guild ${guildId}:`, e.message);
+    }
+    console.log(`[EconomyPanel] Reposted fresh board ${newMsg.id} in guild ${guildId}.`);
+    return newMsg;
   }
 
   /**

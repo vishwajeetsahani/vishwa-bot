@@ -177,6 +177,7 @@ First: click ✅ Verify in <#1577318996716290179> to unlock the server, then pic
         daily_channel_id TEXT DEFAULT NULL,
         daily_reminder_enabled BOOLEAN DEFAULT 1,
         daily_reminder_interval_minutes INTEGER DEFAULT 120,
+        board_repost_last_at INTEGER DEFAULT NULL,
         admin_log_channel_id TEXT DEFAULT NULL,
         verify_channel_id TEXT DEFAULT NULL,
         verify_message_id TEXT DEFAULT NULL,
@@ -580,6 +581,17 @@ First: click ✅ Verify in <#1577318996716290179> to unlock the server, then pic
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
         FOREIGN KEY (guild_id) REFERENCES guild_configs(guild_id) ON DELETE CASCADE
       );
+
+      CREATE TABLE IF NOT EXISTS temp_role_grants (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        guild_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        role_id TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        expires_at DATETIME NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_temp_role_grants_expiry ON temp_role_grants(expires_at);
 
       CREATE TABLE IF NOT EXISTS xp_multipliers (
         id TEXT PRIMARY KEY NOT NULL,
@@ -1151,6 +1163,9 @@ First: click ✅ Verify in <#1577318996716290179> to unlock the server, then pic
     // Defaults ON / every 120 minutes; per-guild toggle + interval.
     try { this.db.exec('ALTER TABLE guild_configs ADD COLUMN daily_reminder_enabled BOOLEAN DEFAULT 1'); } catch (e) {}
     try { this.db.exec('ALTER TABLE guild_configs ADD COLUMN daily_reminder_interval_minutes INTEGER DEFAULT 120'); } catch (e) {}
+    // v6.19: board-repost last-run timestamp (BoardRepostService).
+    // Epoch ms of the last sweep that reposted at least one board.
+    try { this.db.exec('ALTER TABLE guild_configs ADD COLUMN board_repost_last_at INTEGER DEFAULT NULL'); } catch (e) {}
     // v6.3: verification gate + bad-word filter columns for old DBs.
     try { this.db.exec('ALTER TABLE guild_configs ADD COLUMN verify_channel_id TEXT DEFAULT NULL'); } catch (e) {}
     try { this.db.exec('ALTER TABLE guild_configs ADD COLUMN verify_message_id TEXT DEFAULT NULL'); } catch (e) {}
@@ -1373,6 +1388,7 @@ class GuildConfigRepository {
     this.updateDailyChannel = db.prepare('UPDATE guild_configs SET daily_channel_id = ? WHERE guild_id = ?');
     this.updateDailyReminderEnabled = db.prepare('UPDATE guild_configs SET daily_reminder_enabled = ? WHERE guild_id = ?');
     this.updateDailyReminderInterval = db.prepare('UPDATE guild_configs SET daily_reminder_interval_minutes = ? WHERE guild_id = ?');
+    this.updateBoardRepostLastAt = db.prepare('UPDATE guild_configs SET board_repost_last_at = ? WHERE guild_id = ?');
     this.updateAdminLogChannel = db.prepare('UPDATE guild_configs SET admin_log_channel_id = ? WHERE guild_id = ?');
     this.updateVerifyChannel = db.prepare('UPDATE guild_configs SET verify_channel_id = ? WHERE guild_id = ?');
     this.updateVerifyMessage = db.prepare('UPDATE guild_configs SET verify_message_id = ? WHERE guild_id = ?');
@@ -1439,6 +1455,7 @@ class GuildConfigRepository {
       if (updates.dailyChannel !== undefined) totalChanges += (this.updateDailyChannel.run(updates.dailyChannel, guildId)?.changes || 0);
       if (updates.dailyReminderEnabled !== undefined) totalChanges += (this.updateDailyReminderEnabled.run(updates.dailyReminderEnabled ? 1 : 0, guildId)?.changes || 0);
       if (updates.dailyReminderIntervalMinutes !== undefined) totalChanges += (this.updateDailyReminderInterval.run(Math.max(30, Math.min(1440, parseInt(updates.dailyReminderIntervalMinutes) || 120)), guildId)?.changes || 0);
+      if (updates.boardRepostLastAt !== undefined) totalChanges += (this.updateBoardRepostLastAt.run(updates.boardRepostLastAt, guildId)?.changes || 0);
       if (updates.adminLogChannel !== undefined) totalChanges += (this.updateAdminLogChannel.run(updates.adminLogChannel, guildId)?.changes || 0);
       if (updates.verifyChannel !== undefined) totalChanges += (this.updateVerifyChannel.run(updates.verifyChannel, guildId)?.changes || 0);
       if (updates.verifyMessageId !== undefined) totalChanges += (this.updateVerifyMessage.run(updates.verifyMessageId, guildId)?.changes || 0);
@@ -1515,6 +1532,7 @@ class GuildConfigRepository {
       dailyChannel: row.daily_channel_id,
       dailyReminderEnabled: row.daily_reminder_enabled === undefined ? true : !!row.daily_reminder_enabled,
       dailyReminderIntervalMinutes: row.daily_reminder_interval_minutes ?? 120,
+      boardRepostLastAt: row.board_repost_last_at ?? null,
       adminLogChannel: row.admin_log_channel_id,
       verifyChannel: row.verify_channel_id,
       verifyMessageId: row.verify_message_id,

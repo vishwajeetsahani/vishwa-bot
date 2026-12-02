@@ -87,8 +87,12 @@ class QuestPanel {
   /**
    * Send or edit the persistent Quest Panel message in the configured channel.
    * Self-healing: if the message is deleted, automatically recreate it.
+   * @param {string} guildId
+   * @param {boolean} [forceNew=false] v6.19: when true, always post a
+   *   brand-new board message instead of editing the existing one
+   *   (used by the 2-hour board repost).
    */
-  async sendOrUpdatePanel(guildId) {
+  async sendOrUpdatePanel(guildId, forceNew = false) {
     const db = this.getDb();
     const client = this.getClient();
     if (!client) return;
@@ -257,17 +261,58 @@ class QuestPanel {
     }
 
     try {
-      if (message) {
+      if (message && !forceNew) {
         // Edit existing panel message
         await message.edit({ embeds: [embed], components: [row1, row2] });
       } else {
-        // Create new panel message
+        // Create new panel message (or forced fresh repost)
         message = await channel.send({ embeds: [embed], components: [row1, row2] });
         db.questSettings.update(guildId, { questPanelMessageId: message.id });
       }
     } catch (err) {
       console.error('[QuestPanel] Error sending/editing panel message:', err);
     }
+  }
+
+  /**
+   * v6.19: repost the Quest Board FRESH — post a brand-new board
+   * message (forceNew), pin it, then delete the previous board
+   * message(s) via deleteDuplicateBoards. Post-first ordering is
+   * deliberate: if the send fails, the old board stays in place and
+   * the repost simply retries on the next sweep. Returns the new
+   * message, or null when it could not post.
+   * @param {string} guildId
+   * @returns {Promise<import('discord.js').Message|null>}
+   */
+  async repostBoard(guildId) {
+    const db = this.getDb();
+    const client = this.getClient();
+    if (!client) return null;
+
+    const settingsBefore = db.questSettings.get(guildId);
+    const beforeId = settingsBefore ? settingsBefore.questPanelMessageId : null;
+    await this.sendOrUpdatePanel(guildId, true);
+    const settingsAfter = db.questSettings.get(guildId);
+    const newId = settingsAfter ? settingsAfter.questPanelMessageId : null;
+    if (!newId || newId === beforeId) {
+      console.warn(`[QuestPanel] Board repost did not produce a new message in guild ${guildId} — keeping the old board.`);
+      return null;
+    }
+
+    const channel = await this.resolveQuestChannel(guildId);
+    if (!channel) return null;
+    const newMsg = await channel.messages.fetch(newId).catch(() => null);
+    if (!newMsg) return null;
+    try { await newMsg.pin().catch(() => null); } catch (e) { /* pin is best effort */ }
+
+    try {
+      const { deleteDuplicateBoards } = require('../../../utils/panelAdopt');
+      await deleteDuplicateBoards(channel, client, '⚔️ Server Quest Board', newMsg.id);
+    } catch (e) {
+      console.warn(`[QuestPanel] Post-repost duplicate cleanup failed for guild ${guildId}:`, e.message);
+    }
+    console.log(`[QuestPanel] Reposted fresh board ${newMsg.id} in guild ${guildId}.`);
+    return newMsg;
   }
 
   /**

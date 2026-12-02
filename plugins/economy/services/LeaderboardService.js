@@ -191,6 +191,66 @@ class LeaderboardService {
   }
 
   /**
+   * v6.19: repost the board FRESH — post a brand-new board message,
+   * store its ID, pin it, then delete the previous board message(s).
+   * Post-first ordering is deliberate: if the send fails, the old
+   * board stays in place and nothing is lost (the repost simply
+   * retries on the next sweep); deleting first would risk leaving
+   * the channel board-less. The hourly edit-in-place refresh keeps
+   * working on the new message because the stored ID is updated.
+   * Weekly/monthly posts are never touched — they have different
+   * titles and deleteDuplicateBoards only matches the exact board
+   * title. Returns the new message, or null when it could not post.
+   * @param {import('discord.js').Client} client
+   * @param {string} guildId
+   * @returns {Promise<import('discord.js').Message|null>}
+   */
+  async repostBoard(client, guildId) {
+    const db = this.getDb();
+    const guild = client.guilds.cache.get(guildId)
+      || await client.guilds.fetch(guildId).catch(() => null);
+    if (!guild) return null;
+
+    const channel = await this.resolveChannel(guild);
+    if (!channel) {
+      console.log(`[Leaderboard] No #leaderboard channel in guild ${guildId} — skipping board repost.`);
+      return null;
+    }
+
+    try {
+      const botMember = guild.members && guild.members.me;
+      if (botMember && channel.permissionsFor) {
+        const perms = channel.permissionsFor(botMember);
+        if (perms && (!perms.has('SendMessages') || !perms.has('EmbedLinks'))) {
+          console.warn(`[Leaderboard] Missing SendMessages/EmbedLinks in #${channel.name} (guild ${guildId}) — skipping board repost.`);
+          return null;
+        }
+      }
+    } catch (e) { /* fall through and try anyway */ }
+
+    const embed = await buildLeaderboardEmbed(client, db, guildId, guild.name);
+    let newMsg = null;
+    try {
+      newMsg = await channel.send({ embeds: [embed] });
+    } catch (err) {
+      console.error(`[Leaderboard] Failed to post fresh board in guild ${guildId}:`, err.message);
+      return null;
+    }
+    db.persistentPanels.set(guildId, PANEL_TYPE, channel.id, newMsg.id, '🟢 Active');
+    try { await newMsg.pin().catch(() => null); } catch (e) { /* pin is best effort */ }
+
+    try {
+      const { deleteDuplicateBoards } = require('../../../utils/panelAdopt');
+      const boardTitle = `🏆 Leaderboard — ${guild.name || 'Server'}`;
+      await deleteDuplicateBoards(channel, client, boardTitle, newMsg.id);
+    } catch (e) {
+      console.warn(`[Leaderboard] Post-repost duplicate cleanup failed for guild ${guildId}:`, e.message);
+    }
+    console.log(`[Leaderboard] Reposted fresh board ${newMsg.id} in guild ${guildId}.`);
+    return newMsg;
+  }
+
+  /**
    * v6.17: has this period's leaderboard already been posted in the
    * channel? Scans the last HISTORY_FETCH_LIMIT messages for a
    * bot-authored embed whose title contains the period label

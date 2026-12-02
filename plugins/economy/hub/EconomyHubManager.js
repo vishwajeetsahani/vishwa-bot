@@ -337,7 +337,7 @@ class EconomyHubManager {
 
           let purchaseRes;
           try {
-            purchaseRes = economyService.purchaseShopItem(guildId, userId, item.id);
+            purchaseRes = await economyService.purchaseShopItem(guildId, userId, item.id);
           } catch (pErr) {
             const errorMsg = pErr.message;
             const content = errorMsg.startsWith('❌') ? errorMsg : `❌ Purchase failed: ${errorMsg}`;
@@ -375,7 +375,9 @@ class EconomyHubManager {
                 { name: '🆔 Order ID', value: `\`${purchaseRes.order.id}\``, inline: true },
                 { name: '🏷️ Price Paid', value: `\`${currentSettings.currencySymbol || '🪙'} ${purchaseRes.price.toLocaleString()}\``, inline: true },
                 { name: '⏳ Status', value: '`Pending Approval`', inline: true },
-                { name: 'ℹ️ Notice', value: 'Coins have been reserved. An administrator will review your order shortly.', inline: false }
+                { name: 'ℹ️ Notice', value: purchaseRes.deliveryError
+                  ? `The role could not be granted automatically (${purchaseRes.deliveryError}). Coins have been reserved — an administrator will review your order shortly.`
+                  : 'Coins have been reserved. An administrator will review your order shortly.', inline: false }
               )
               .setFooter({ text: 'Order Created • Vishwa Marketplace' })
               .setTimestamp();

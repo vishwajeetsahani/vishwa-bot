@@ -135,7 +135,14 @@ router.post('/users/:userId/add-money', (req, res) => {
   try {
     const { guildId, userId } = req.params;
     const { wallet = 0, bank = 0, reason = 'Admin added funds' } = req.body || {};
-    const profile = EconomyService.adminAddMoney(guildId, userId, parseInt(wallet, 10), parseInt(bank, 10), reason);
+    // v6.20: same 1,000,000 cap as the /eco command — the service-level
+    // max is 999 trillion, so validate at this admin entry point.
+    const w = parseInt(wallet, 10);
+    const b = parseInt(bank, 10);
+    if (!Number.isInteger(w) || !Number.isInteger(b) || Math.abs(w) > 1000000 || Math.abs(b) > 1000000) {
+      return res.status(400).json({ success: false, error: 'wallet/bank must be integers between -1,000,000 and 1,000,000.' });
+    }
+    const profile = EconomyService.adminAddMoney(guildId, userId, w, b, reason);
     res.json({ success: true, profile });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message || 'Failed to add money' });
@@ -146,7 +153,12 @@ router.post('/users/:userId/remove-money', (req, res) => {
   try {
     const { guildId, userId } = req.params;
     const { wallet = 0, bank = 0, reason = 'Admin removed funds' } = req.body || {};
-    const profile = EconomyService.adminRemoveMoney(guildId, userId, parseInt(wallet, 10), parseInt(bank, 10), reason);
+    const w = parseInt(wallet, 10);
+    const b = parseInt(bank, 10);
+    if (!Number.isInteger(w) || !Number.isInteger(b) || Math.abs(w) > 1000000 || Math.abs(b) > 1000000) {
+      return res.status(400).json({ success: false, error: 'wallet/bank must be integers between -1,000,000 and 1,000,000.' });
+    }
+    const profile = EconomyService.adminRemoveMoney(guildId, userId, w, b, reason);
     res.json({ success: true, profile });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message || 'Failed to remove money' });

@@ -92,6 +92,18 @@ module.exports = {
       console.error('[Ready] Reminder worker failed to start:', err.message);
     }
 
+    // Start Board Repost Worker (v6.19, sweep every 30 min, reposts
+    // the #daily / #shop / #leaderboard / #quest boards fresh at most
+    // once per 2 hours per guild, so the channels never feel empty)
+    try {
+      const boardRepostService = require('../plugins/economy/services/BoardRepostService');
+      if (boardRepostService && typeof boardRepostService.startSchedulerWorker === 'function') {
+        boardRepostService.startSchedulerWorker(client);
+      }
+    } catch (err) {
+      console.error('[Ready] Board repost worker failed to start:', err.message);
+    }
+
     // Start YouTube Auto-Notifier (v6.11) — polls the @vyntrixplays RSS
     // feed every 15 min and posts new videos to #youtube (fallback
     // #updates). First run seeds silently, so no old-video spam.

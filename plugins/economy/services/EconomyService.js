@@ -826,6 +826,17 @@ class EconomyService {
                 });
                 deliveryResult.data = { roleId: item.roleId, granted: true };
                 this.logStoreAction(guildId, 'SYSTEM', 'ROLE_GRANTED', { targetId: userId, details: `Role ID: ${item.roleId}` });
+                // v6.20: a temp_role must actually expire. Record the grant
+                // (duration in days; 0/missing = no expiry configured, the
+                // role is left alone) so TempRoleService can remove it.
+                if (rewardType === 'temp_role' && item.duration > 0) {
+                  try {
+                    const tempRoleService = require('./TempRoleService');
+                    tempRoleService.recordGrant(guildId, userId, item.roleId, item.id, item.duration);
+                  } catch (e) {
+                    console.error('[RewardDelivery] Failed to record temp role grant:', e.message);
+                  }
+                }
               }
             }
           }
@@ -862,6 +873,15 @@ class EconomyService {
                 });
                 deliveryResult.data = { roleId: item.roleId, granted: true };
                 this.logStoreAction(guildId, 'SYSTEM', 'VIP_ROLE_GRANTED', { targetId: userId, details: `VIP Role ID: ${item.roleId}` });
+                // v6.20: the VIP descriptions promise an exclusive badge
+                // (MVP/Elite/Legend). Grant it as an inventory badge item
+                // (same `badge:<name>` pattern quest rewards use) so the
+                // buyer actually owns it and can see it in /inventory.
+                try {
+                  db.inventory.addItem(guildId, userId, `badge:${item.name}`, 1);
+                } catch (e) {
+                  console.error('[RewardDelivery] Failed to grant VIP badge:', e.message);
+                }
               }
             }
           }
@@ -892,7 +912,7 @@ class EconomyService {
   // Anti-Cheat Purchase Pipeline & Order Management
   // -----------------------------------------------------------------------
 
-  purchaseShopItem(guildId, userId, itemId) {
+  async purchaseShopItem(guildId, userId, itemId) {
     if (!guildId || !userId || !itemId) {
       throw new Error('guildId, userId, and itemId are required for purchase.');
     }
@@ -907,6 +927,34 @@ class EconomyService {
     if (item.isHidden) {
       throw new Error('Item is currently unavailable.');
     }
+
+    const rewardType = item.rewardType || 'role';
+
+    // v6.20: a role item with no Discord role configured used to charge
+    // coins and grant nothing (deliverReward silently skipped a null
+    // roleId). Block the purchase instead of taking the buyer's coins.
+    if ((rewardType === 'role' || rewardType === 'perm_role' || rewardType === 'temp_role' || rewardType === 'vip_role') && !item.roleId) {
+      throw new Error('This item has no Discord role configured yet. Ask an admin to set it up before buying.');
+    }
+
+    // v6.20: a role you already own cannot be bought again — previously
+    // re-buying a role item charged full price for a role the buyer
+    // already had. (VIP tiers have their own progression checks below.)
+    if (rewardType === 'role' || rewardType === 'perm_role' || rewardType === 'temp_role') {
+      const owned = db.sqlite.prepare(
+        'SELECT quantity FROM inventory WHERE guild_id = ? AND user_id = ? AND item_id = ?'
+      ).get(guildId, userId, item.id);
+      if (owned && owned.quantity >= 1) {
+        throw new Error('You already own this item.');
+      }
+    }
+
+    // v6.20: rewardType 'custom' ("Future Custom Plugin" in the dashboard)
+    // has no delivery code at all — buying it used to charge coins and
+    // grant nothing. Force it through admin approval like 'manual' until
+    // a real delivery exists for it.
+    const requiresApproval = !!item.requiresApproval || rewardType === 'manual' || rewardType === 'custom';
+    const initialStatus = requiresApproval ? 'pending' : 'completed';
 
     // Check limited time availability
     if (item.limitedTime) {
@@ -976,10 +1024,6 @@ class EconomyService {
       throw new Error(`Insufficient coins. Required: ${finalPrice}, Available: ${currentBalance}`);
     }
 
-    const rewardType = item.rewardType || 'role';
-    const requiresApproval = !!item.requiresApproval || rewardType === 'manual';
-    const initialStatus = requiresApproval ? 'pending' : 'completed';
-
     let order = null;
 
     // Transactional Execution
@@ -1036,34 +1080,55 @@ class EconomyService {
 
     purchaseTx();
 
-    // Deliver reward if instant
+    // Deliver reward if instant. v6.20: delivery is AWAITED and its result
+    // is checked — previously it was fire-and-forget, so a failed role
+    // grant left the buyer charged with a 'completed' order and a
+    // "Purchase Confirmed!" message. On failure the order goes back to
+    // 'pending' (coins stay reserved, an admin can retry the approval)
+    // and the caller is told why instead of being shown success.
+    let deliveryError = null;
+    let finalStatus = initialStatus;
     if (initialStatus === 'completed') {
-      this.deliverReward(guildId, userId, item, order);
-
-      // Publish shop purchase event
-      eventBus.publish('shopPurchase', {
-        guildId,
-        userId,
-        itemName: item.name,
-        cost: finalPrice,
-        reward: item.rewardType || 'role'
-      });
-
-      // Trigger post-purchase hook
-      const shopPanel = container.has('shopPanel') ? container.resolve('shopPanel') : require('./ShopPanel');
-      if (shopPanel && typeof shopPanel.onPurchaseComplete === 'function') {
-        shopPanel.onPurchaseComplete(guildId, order.id, userId, item.name).catch(err => {
-          console.error('[EconomyService] Error in onPurchaseComplete hook:', err);
+      const delRes = await this.deliverReward(guildId, userId, item, order);
+      if (!delRes.success) {
+        deliveryError = delRes.error || 'Role delivery failed.';
+        finalStatus = 'pending';
+        try {
+          db.orders.updateStatus(guildId, order.id, 'pending', {
+            deliveryData: { error: deliveryError }
+          });
+        } catch (e) { /* status stays completed; the audit log below still records it */ }
+        this.logStoreAction(guildId, 'SYSTEM', 'DELIVERY_FAILED', {
+          targetId: userId,
+          details: `Order: ${order.id}, Item: ${item.name}, Error: ${deliveryError}`
         });
+      } else {
+        // Publish shop purchase event
+        eventBus.publish('shopPurchase', {
+          guildId,
+          userId,
+          itemName: item.name,
+          cost: finalPrice,
+          reward: item.rewardType || 'role'
+        });
+
+        // Trigger post-purchase hook
+        const shopPanel = container.has('shopPanel') ? container.resolve('shopPanel') : require('./ShopPanel');
+        if (shopPanel && typeof shopPanel.onPurchaseComplete === 'function') {
+          shopPanel.onPurchaseComplete(guildId, order.id, userId, item.name).catch(err => {
+            console.error('[EconomyService] Error in onPurchaseComplete hook:', err);
+          });
+        }
       }
     }
 
     return {
       success: true,
       order,
-      status: initialStatus,
-      requiresApproval,
+      status: finalStatus,
+      requiresApproval: requiresApproval || finalStatus === 'pending',
       price: finalPrice,
+      deliveryError,
       item
     };
   }
@@ -1093,6 +1158,23 @@ class EconomyService {
     if (item) {
       const delRes = await this.deliverReward(guildId, order.userId, item, order);
       deliveryData = delRes.data;
+      // v6.20: a failed delivery used to be swallowed and the order marked
+      // completed anyway. Leave the order pending and throw so the admin
+      // sees the real error and can retry after fixing the cause (e.g.
+      // bot role hierarchy / missing permissions).
+      if (!delRes.success) {
+        const deliveryError = delRes.error || 'Role delivery failed.';
+        try {
+          db.orders.updateStatus(guildId, orderId, 'pending', {
+            deliveryData: { error: deliveryError }
+          });
+        } catch (e) { /* order stays pending from before; audit log below still records it */ }
+        this.logStoreAction(guildId, adminId, 'DELIVERY_FAILED', {
+          targetId: order.userId,
+          details: `Order ${orderId} for item ${order.itemName}. Error: ${deliveryError}`
+        });
+        throw new Error(`Delivery failed: ${deliveryError} Order left pending — fix the cause and approve again.`);
+      }
     }
 
     const updatedOrder = db.orders.updateStatus(guildId, orderId, 'completed', {

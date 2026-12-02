@@ -209,6 +209,53 @@ class ShopPanel {
     }
   }
 
+  /**
+   * v6.19: repost the Shop Board FRESH — post a brand-new board
+   * message (forceNew), pin it, then delete the previous board
+   * message(s) via deleteDuplicateBoards. Post-first ordering is
+   * deliberate: if the send fails, the old board stays in place and
+   * the repost simply retries on the next sweep. Returns the new
+   * message, or null when it could not post.
+   * @param {string} guildId
+   * @returns {Promise<import('discord.js').Message|null>}
+   */
+  async repostBoard(guildId) {
+    const db = this.getDb();
+    const client = this.getClient();
+    if (!client) return null;
+
+    const before = db.persistentPanels.get(guildId, 'shop');
+    const beforeId = before ? before.messageId : null;
+    await this.sendOrUpdatePanel(guildId, null, true);
+    const after = db.persistentPanels.get(guildId, 'shop');
+    const newId = after ? after.messageId : null;
+    if (!newId || newId === beforeId) {
+      console.warn(`[ShopPanel] Board repost did not produce a new message in guild ${guildId} — keeping the old board.`);
+      return null;
+    }
+
+    const guild = client.guilds.cache.get(guildId)
+      || await client.guilds.fetch(guildId).catch(() => null);
+    const channel = guild
+      ? (guild.channels.cache.get(after.channelId)
+        || await guild.channels.fetch(after.channelId).catch(() => null))
+      : (client.channels.cache.get(after.channelId)
+        || await client.channels.fetch(after.channelId).catch(() => null));
+    if (!channel) return null;
+    const newMsg = await channel.messages.fetch(newId).catch(() => null);
+    if (!newMsg) return null;
+    try { await newMsg.pin().catch(() => null); } catch (e) { /* pin is best effort */ }
+
+    try {
+      const { deleteDuplicateBoards } = require('../../../utils/panelAdopt');
+      await deleteDuplicateBoards(channel, client, '🛒 Server Shop Board', newMsg.id);
+    } catch (e) {
+      console.warn(`[ShopPanel] Post-repost duplicate cleanup failed for guild ${guildId}:`, e.message);
+    }
+    console.log(`[ShopPanel] Reposted fresh board ${newMsg.id} in guild ${guildId}.`);
+    return newMsg;
+  }
+
   async handleInteraction(interaction) {
     const customId = interaction.customId;
     const guildId = interaction.guildId;

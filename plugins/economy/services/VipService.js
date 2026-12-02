@@ -25,10 +25,67 @@ class VipService {
       return;
     }
 
+    // v6.20: heal missing VIP role links on boot (and on every expiry
+    // tick, cheaply) — the DB is wiped on redeploy, so vipSettings role
+    // IDs come back null while the roles still exist in Discord. Without
+    // this, VIP purchases would charge coins and grant no role.
+    this.resolveVipRoles(client).catch(() => null);
+
+    // v6.20: temp-role expiry worker lives here so no other boot file
+    // needs editing — same scheduler, same 1-minute cadence.
+    try {
+      const tempRoleService = require('./TempRoleService');
+      tempRoleService.startSchedulerWorker(client);
+    } catch (e) {
+      console.warn('[VipService] TempRoleService worker could not start:', e.message);
+    }
+
     // Run expiration check every 1 minute (60,000 ms)
     scheduler.schedule('vip-expiry-worker', 60 * 1000, async () => {
       await this.checkExpirations(client);
     }, true); // Run immediately on startup
+  }
+
+  /**
+   * v6.20: fill in any VIP tier role ID that is null by finding the role
+   * with the tier's exact name in the guild (case-insensitive, exactly
+   * one match). Only touches tiers whose role ID is missing, and only
+   * persists when a match is found. Re-reading the settings afterwards
+   * re-seeds the tier shop items with the resolved role IDs.
+   * @param {import('discord.js').Client} client
+   */
+  async resolveVipRoles(client) {
+    const TIERS = [
+      { key: 'vipRoleId', name: 'VIP' },
+      { key: 'vipPlusRoleId', name: 'VIP+' },
+      { key: 'mvpRoleId', name: 'MVP' },
+      { key: 'eliteRoleId', name: 'Elite' },
+      { key: 'legendRoleId', name: 'Legend' }
+    ];
+    for (const [, guild] of client.guilds.cache) {
+      try {
+        const settings = db.vipSettings.get(guild.id);
+        const missing = TIERS.filter(t => !settings[t.key]);
+        if (missing.length === 0) continue;
+        const updates = {};
+        for (const tier of missing) {
+          const matches = guild.roles.cache.filter(
+            r => r.name.trim().toLowerCase() === tier.name.toLowerCase()
+          );
+          if (matches.size === 1) {
+            updates[tier.key] = matches.first().id;
+          }
+        }
+        if (Object.keys(updates).length > 0) {
+          db.vipSettings.update(guild.id, updates);
+          // Re-reading re-seeds the tier shop items with the new role IDs.
+          db.vipSettings.get(guild.id);
+          console.log(`[VipService] Resolved VIP role IDs by name in guild ${guild.id}:`, updates);
+        }
+      } catch (err) {
+        console.error(`[VipService] Failed to resolve VIP roles in guild ${guild.id}:`, err.message);
+      }
+    }
   }
 
   /**
@@ -37,6 +94,9 @@ class VipService {
    */
   async checkExpirations(client) {
     try {
+      // v6.20: re-run the role resolve each tick (early-returns when all
+      // five IDs are set) so roles created after boot still get linked.
+      await this.resolveVipRoles(client).catch(() => null);
       const expiredMemberships = db.userVipMemberships.getActiveExpiredMemberships();
       if (expiredMemberships.length === 0) return;
 
