@@ -3090,6 +3090,28 @@ class XpLevelRewardsGrantedRepository {
     ).run(guildId, userId, rewardId, level);
     return true;
   }
+
+  // v6.21: remove one granted mark (used when an admin demotes a user —
+  // the tier's role is taken away, so the mark must go too or the user
+  // could never earn that tier again).
+  unmark(guildId, userId, rewardId) {
+    this.configs.get(guildId);
+    this.db.prepare(
+      'DELETE FROM xp_level_rewards_granted WHERE guild_id = ? AND user_id = ? AND reward_id = ?'
+    ).run(guildId, userId, rewardId);
+    return true;
+  }
+
+  // v6.21: wipe the "already paid" marks for every tier above `level`.
+  // A demoted user who climbs back re-earns those tiers (role + coins).
+  // Coins already paid are NOT clawed back — only the marks move.
+  clearAboveLevel(guildId, userId, level) {
+    this.configs.get(guildId);
+    const res = this.db.prepare(
+      'DELETE FROM xp_level_rewards_granted WHERE guild_id = ? AND user_id = ? AND level > ?'
+    ).run(guildId, userId, level);
+    return res.changes || 0;
+  }
 }
 
 // YouTube auto-notifier (v6.11): which video IDs have already been seen.

@@ -591,6 +591,48 @@ class XpService {
     }
   }
 
+  // -----------------------------------------------------------------------
+  // Level-Down Revocation (v6.21)
+  // -----------------------------------------------------------------------
+
+  // Called when an admin demotes a user (/xp remove, /xp set to a lower
+  // value, /xp reset). A rank role is the visible "tag" for a level, so a
+  // user demoted below a tier must lose that tier's role — otherwise the
+  // tag lies about the level. Coins already paid are NOT clawed back
+  // (they may already be spent); 'item'/'badge' rewards stay in the
+  // inventory/achievements because they cannot be cleanly revoked. The
+  // granted marks for those tiers are cleared, so climbing back re-grants
+  // the role (and the coins) — the slate for those levels is wiped.
+  async revokeRewardsAboveLevel(guild, user, newLevel) {
+    if (!guild || !user) return { rolesRemoved: [], marksCleared: 0 };
+    const guildId = guild.id;
+    try {
+      const rewards = db.xpLevelRewards.list(guildId).filter(r => r.level > newLevel);
+      if (rewards.length === 0) return { rolesRemoved: [], marksCleared: 0 };
+
+      const member = await guild.members.fetch(user.id).catch(() => null);
+      const rolesRemoved = [];
+      for (const reward of rewards) {
+        if (!db.xpLevelRewardsGranted.has(guildId, user.id, reward.id)) continue;
+        if (reward.rewardType === 'role' && member && reward.rewardValue) {
+          if (member.roles.cache.has(reward.rewardValue)) {
+            try {
+              await member.roles.remove(reward.rewardValue);
+              rolesRemoved.push(reward.rewardValue);
+            } catch (e) {
+              console.error(`[XpService revokeRewards] Could not remove role ${reward.rewardValue} from ${user.id}:`, e.message);
+            }
+          }
+        }
+      }
+      const marksCleared = db.xpLevelRewardsGranted.clearAboveLevel(guildId, user.id, newLevel);
+      return { rolesRemoved, marksCleared };
+    } catch (err) {
+      console.error('[XpService revokeRewardsAboveLevel] Error:', err);
+      return { rolesRemoved: [], marksCleared: 0 };
+    }
+  }
+
   // Builds the "what you won" lines for the level-up announcement, one
   // line per level crossed: custom rank emoji (falls back to the Unicode
   // animal emoji), the rank role name, and the coin bonus.

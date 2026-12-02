@@ -2,6 +2,16 @@ const express = require('express');
 const router = express.Router({ mergeParams: true });
 const { EconomyService } = require('../../plugins/economy/services/EconomyService');
 
+// v6.21: strict integer parsing for money amounts. parseInt() silently
+// truncates floats ("1.5" -> 1) and accepts junk ("12abc" -> 12); a money
+// amount that is not a clean integer must be rejected, not quietly changed.
+function toStrictInt(value) {
+  if (value === undefined || value === null || value === '') return 0;
+  if (typeof value === 'number') return Number.isInteger(value) ? value : NaN;
+  if (typeof value === 'string' && /^-?\d+$/.test(value.trim())) return parseInt(value, 10);
+  return NaN;
+}
+
 // 1. GET /api/v1/guilds/:guildId/economy - Full Dashboard Aggregated Payload
 router.get('/', (req, res) => {
   try {
@@ -137,8 +147,11 @@ router.post('/users/:userId/add-money', (req, res) => {
     const { wallet = 0, bank = 0, reason = 'Admin added funds' } = req.body || {};
     // v6.20: same 1,000,000 cap as the /eco command — the service-level
     // max is 999 trillion, so validate at this admin entry point.
-    const w = parseInt(wallet, 10);
-    const b = parseInt(bank, 10);
+    // v6.21: parseInt() silently truncated floats (1.5 -> 1), so validate
+    // the raw value is an integer first — a float must be rejected, not
+    // quietly rounded down.
+    const w = toStrictInt(wallet);
+    const b = toStrictInt(bank);
     if (!Number.isInteger(w) || !Number.isInteger(b) || Math.abs(w) > 1000000 || Math.abs(b) > 1000000) {
       return res.status(400).json({ success: false, error: 'wallet/bank must be integers between -1,000,000 and 1,000,000.' });
     }
@@ -153,8 +166,8 @@ router.post('/users/:userId/remove-money', (req, res) => {
   try {
     const { guildId, userId } = req.params;
     const { wallet = 0, bank = 0, reason = 'Admin removed funds' } = req.body || {};
-    const w = parseInt(wallet, 10);
-    const b = parseInt(bank, 10);
+    const w = toStrictInt(wallet);
+    const b = toStrictInt(bank);
     if (!Number.isInteger(w) || !Number.isInteger(b) || Math.abs(w) > 1000000 || Math.abs(b) > 1000000) {
       return res.status(400).json({ success: false, error: 'wallet/bank must be integers between -1,000,000 and 1,000,000.' });
     }
@@ -175,12 +188,31 @@ router.post('/users/:userId/reset', (req, res) => {
   }
 });
 
-router.post('/users/:userId/give-item', (req, res) => {
+router.post('/users/:userId/give-item', async (req, res) => {
   try {
     const { guildId, userId } = req.params;
     const { itemId, quantity = 1 } = req.body || {};
     if (!itemId) {
       return res.status(400).json({ success: false, error: 'itemId is required' });
+    }
+    // v6.21: a SHOP item must go through real delivery (role, VIP tier +
+    // badge, temp-role expiry) — the old path only added an inventory row,
+    // so a dashboard-given VIP never actually gave the role. Non-shop
+    // inventory items (e.g. badge:xxx) still use the plain upsert below.
+    const shopItem = EconomyService.listShopItems(guildId).find(i => i.id === itemId || i.itemId === itemId);
+    if (shopItem) {
+      const result = await EconomyService.giveShopItem(guildId, userId, shopItem.id, 'dashboard', 'Dashboard give');
+      const profile = EconomyService.getUserProfile(guildId, userId);
+      return res.json({
+        success: true,
+        profile,
+        delivery: {
+          status: result.status,
+          orderId: result.order ? result.order.id : null,
+          requiresApproval: result.requiresApproval,
+          deliveryError: result.deliveryError || null
+        }
+      });
     }
     const profile = EconomyService.adminGiveItem(guildId, userId, itemId, parseInt(quantity, 10));
     res.json({ success: true, profile });

@@ -41,6 +41,13 @@ module.exports = {
         .addUserOption(option => option.setName('user').setDescription('The target user').setRequired(true))
         .addStringOption(option => option.setName('reason').setDescription('The reason for resetting coins').setRequired(false))
     )
+    .addSubcommand(sub =>
+      sub.setName('give-item')
+        .setDescription('Give a shop item to a user for free, with full delivery.')
+        .addUserOption(option => option.setName('user').setDescription('The target user').setRequired(true))
+        .addStringOption(option => option.setName('item').setDescription('Shop item ID or exact name (e.g. VIP, or vip_role_tier_1_...)').setRequired(true))
+        .addStringOption(option => option.setName('reason').setDescription('The reason for giving the item').setRequired(false))
+    )
     .setDefaultMemberPermissions(PermissionFlagsBits.UseApplicationCommands),
   modOnly: true,
 
@@ -246,6 +253,102 @@ module.exports = {
           targetId: targetUser.id,
           context: { reward: `Reset wallet and bank balances to 0. Reason: ${reason}` }
         });
+
+        return interaction.editReply({ embeds: [embed] });
+      }
+
+      if (subcommand === 'give-item') {
+        // v6.21: admin give — same pipeline as a shop purchase, minus
+        // payment. Roles are really granted, temp roles recorded with
+        // expiry, VIP tiers + badges applied, custom items go to approval.
+        const input = interaction.options.getString('item').trim();
+
+        // Resolve by exact shop item ID first, then by exact name
+        // (case-insensitive, this guild only). The bot has no slash
+        // autocomplete, so the ID (dashboard shop list) or the exact name
+        // as shown in the shop is the way to pick an item.
+        let item = null;
+        const byId = db.shopItems.get(input);
+        if (byId && byId.guildId === guildId) {
+          item = byId;
+        } else {
+          const matches = db.shopItems.getAll(guildId)
+            .filter(i => i.name.toLowerCase() === input.toLowerCase());
+          if (matches.length === 1) {
+            item = matches[0];
+          } else if (matches.length > 1) {
+            return interaction.editReply({
+              content: `❌ Multiple shop items are named "${input}" — use the item ID instead (see the dashboard shop list).`,
+              ephemeral: true
+            });
+          }
+        }
+        if (!item) {
+          return interaction.editReply({
+            content: `❌ No shop item found for "${input}". Use the item ID (dashboard shop list) or its exact name as shown in the shop.`,
+            ephemeral: true
+          });
+        }
+
+        let result;
+        try {
+          result = await economyService.giveShopItem(guildId, targetUser.id, item.id, moderatorId, reason);
+        } catch (err) {
+          return interaction.editReply({
+            content: `❌ Could not give **${item.name}**: ${err.message}`,
+            ephemeral: true
+          });
+        }
+
+        // Log to database
+        db.economyLogs.create(guildId, moderatorId, targetUser.id, 0, 0, 'ITEM_GIVE', `Gave ${item.name} (${item.id}). Reason: ${reason}`);
+
+        eventBus.publish('economyLog', {
+          guildId,
+          type: 'item_given',
+          userId: targetUser.id,
+          amount: 0,
+          context: { source: 'ADMIN', reason, itemId: item.id, itemName: item.name }
+        });
+        eventBus.publish('adminLog', {
+          guildId,
+          type: 'admin_economy_command',
+          adminId: moderatorId,
+          targetId: targetUser.id,
+          context: { reward: `Gave item ${item.name}. Reason: ${reason}` }
+        });
+
+        const granted = result.status === 'completed' && !result.deliveryError;
+        const embed = new EmbedBuilder()
+          .setColor(granted ? 0x57F287 : 0xFEE75C)
+          .setTitle('🎁 Item Given')
+          .setDescription(
+            granted
+              ? `Successfully gave **${item.name}** to ${targetUser} for free.`
+              : result.requiresApproval
+                ? `**${item.name}** was recorded for ${targetUser}, but it needs admin approval first — the order is pending in the dashboard. Nothing was granted yet.`
+                : `**${item.name}** was recorded for ${targetUser}, but delivery failed: ${result.deliveryError || 'unknown error'} — the order is pending, fix the cause and approve it from the dashboard.`
+          )
+          .addFields(
+            { name: '👤 Moderator', value: `<@${moderatorId}>`, inline: true },
+            { name: '🎯 Target', value: `<@${targetUser.id}>`, inline: true },
+            { name: '📦 Item', value: `\`${item.name}\``, inline: true },
+            { name: '💵 Price', value: `\`${currencyService.format(guildId, item.price)} (free — admin give)\``, inline: true },
+            { name: '🧾 Order', value: result.order ? `\`${result.order.id}\`` : '`—`', inline: true },
+            { name: '📝 Reason', value: reason }
+          )
+          .setTimestamp();
+
+        // v6.21: tell the recipient what they got (or that it is pending).
+        try {
+          await targetUser.send(
+            granted
+              ? `🎁 An admin gave you **${item.name}** in **${interaction.guild?.name || 'the server'}**` +
+                (reason && reason !== 'No reason provided' ? ` — ${reason}` : '') +
+                `. Enjoy!`
+              : `🎁 An admin recorded **${item.name}** for you in **${interaction.guild?.name || 'the server'}**, but it is pending (needs approval / delivery fix) — you'll get it once an admin approves it.`
+          );
+        } catch (e) { /* DMs closed — the give itself already succeeded */ }
 
         return interaction.editReply({ embeds: [embed] });
       }

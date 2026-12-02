@@ -912,10 +912,18 @@ class EconomyService {
   // Anti-Cheat Purchase Pipeline & Order Management
   // -----------------------------------------------------------------------
 
-  async purchaseShopItem(guildId, userId, itemId) {
+  // v6.21: `opts.free` turns this into an admin GIVE — same validation,
+  // same order, same awaited delivery, but no payment. `opts.adminId` /
+  // `opts.reason` are recorded on the order. A give still respects stock,
+  // hidden/limited-time flags, the null-roleId block and the already-own
+  // check; the only rule it skips is the VIP sequential-tier rule (an
+  // admin giving Legend to a tier-0 member means it), while giving a tier
+  // the member already owns (or a higher one) is still blocked.
+  async purchaseShopItem(guildId, userId, itemId, opts = {}) {
     if (!guildId || !userId || !itemId) {
       throw new Error('guildId, userId, and itemId are required for purchase.');
     }
+    const isFree = !!opts.free;
 
     this.createAccount(guildId, userId);
 
@@ -1012,15 +1020,16 @@ class EconomyService {
       if (currentVipTier >= targetVipTier) {
         throw new Error('You already own this VIP tier or a higher one.');
       }
-      if (currentVipTier < targetVipTier - 1) {
+      if (currentVipTier < targetVipTier - 1 && !isFree) {
         throw new Error('You must purchase the previous VIP tier first.');
       }
     }
 
-    const finalPrice = item.discount > 0 ? Math.round(item.price * (1 - item.discount / 100)) : item.price;
+    let finalPrice = item.discount > 0 ? Math.round(item.price * (1 - item.discount / 100)) : item.price;
+    if (isFree) finalPrice = 0;
     const currentBalance = this.getBalance(guildId, userId);
 
-    if (currentBalance < finalPrice) {
+    if (!isFree && currentBalance < finalPrice) {
       throw new Error(`Insufficient coins. Required: ${finalPrice}, Available: ${currentBalance}`);
     }
 
@@ -1028,8 +1037,10 @@ class EconomyService {
 
     // Transactional Execution
     const purchaseTx = db.sqlite.transaction(() => {
-      // 1. Deduct coins
-      this.removeCoins(guildId, userId, finalPrice, 'SHOP', `Purchased ${item.name}`);
+      // 1. Deduct coins (skipped for an admin give — price is 0)
+      if (!isFree) {
+        this.removeCoins(guildId, userId, finalPrice, 'SHOP', `Purchased ${item.name}`);
+      }
 
       // 2. Decrement stock if limited
       if (!item.unlimitedStock && item.stock > 0) {
@@ -1068,11 +1079,13 @@ class EconomyService {
         price: finalPrice,
         rewardType,
         status: initialStatus,
-        notes: item.adminNotes || null
+        notes: isFree
+          ? `ADMIN GIVE by ${opts.adminId || 'admin'}${opts.reason ? `: ${opts.reason}` : ''}`
+          : (item.adminNotes || null)
       });
 
       // 6. Log audit trail
-      this.logStoreAction(guildId, userId, 'PURCHASE_CREATED', {
+      this.logStoreAction(guildId, userId, isFree ? 'GIVE_CREATED' : 'PURCHASE_CREATED', {
         targetId: item.id,
         details: `Order: ${order.id}, Price: ${finalPrice}, Status: ${initialStatus}`
       });
@@ -1102,8 +1115,10 @@ class EconomyService {
           targetId: userId,
           details: `Order: ${order.id}, Item: ${item.name}, Error: ${deliveryError}`
         });
-      } else {
-        // Publish shop purchase event
+      } else if (!isFree) {
+        // Publish shop purchase event + post-purchase hook (public feed
+        // announcement). Skipped for admin gives: a give is not a purchase
+        // and must not be announced as one.
         eventBus.publish('shopPurchase', {
           guildId,
           userId,
@@ -1131,6 +1146,21 @@ class EconomyService {
       deliveryError,
       item
     };
+  }
+
+  // -----------------------------------------------------------------------
+  // Admin Give (v6.21)
+  // -----------------------------------------------------------------------
+
+  // Give a shop item to a user for free, through the same pipeline as a
+  // purchase: same validation, same order, same awaited delivery (role
+  // actually granted, temp_role recorded with expiry, VIP tier + badge
+  // applied, custom/manual items go to approval, never a false success).
+  // The only differences are no payment and no VIP sequential-tier rule.
+  // Throws with a plain message when the give cannot happen (item not
+  // found, no role configured, already owned, out of stock, ...).
+  async giveShopItem(guildId, userId, itemId, adminId, reason = 'Admin give') {
+    return this.purchaseShopItem(guildId, userId, itemId, { free: true, adminId, reason });
   }
 
   listOrders(guildId, options = {}) {
