@@ -104,6 +104,18 @@ module.exports = {
       console.error('[Ready] Board repost worker failed to start:', err.message);
     }
 
+    // Start Discord Database Backup Worker (v6.22, hourly upload of
+    // data/vishwa.db to the private #vishwa-backups channel, so a
+    // redeploy wipe is healed from the latest Discord backup on boot)
+    try {
+      const discordBackup = require('../utils/discordBackup');
+      if (discordBackup && typeof discordBackup.startSchedulerWorker === 'function') {
+        discordBackup.startSchedulerWorker(client);
+      }
+    } catch (err) {
+      console.error('[Ready] Discord backup worker failed to start:', err.message);
+    }
+
     // Start YouTube Auto-Notifier (v6.11) — polls the @vyntrixplays RSS
     // feed every 15 min and posts new videos to #youtube (fallback
     // #updates). First run seeds silently, so no old-video spam.

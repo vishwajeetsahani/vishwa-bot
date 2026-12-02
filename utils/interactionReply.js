@@ -107,8 +107,18 @@ module.exports = {
       options = options || {};
       options.ephemeral = true;
     }
+    // v6.23: `noAutoDelete` keeps a stateful session message alive for
+    // its collector's whole lifetime (e.g. the economy hub — the default
+    // 15s auto-delete used to delete the shop window mid-browse, so
+    // every later click threw 10008 "Unknown Message"). It is stripped
+    // before the call so discord.js never sees an unknown option.
+    const noAutoDelete = options.noAutoDelete === true;
+    if (noAutoDelete) {
+      options = { ...options };
+      delete options.noAutoDelete;
+    }
     const result = await interaction.reply(options);
-    scheduleDeletion(interaction, result, options, false);
+    if (!noAutoDelete) scheduleDeletion(interaction, result, options, false);
     return result;
   },
 

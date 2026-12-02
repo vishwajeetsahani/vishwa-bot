@@ -6,6 +6,23 @@ const components = require('./components');
 const modals = require('./modals');
 const interactionReply = require('../../../utils/interactionReply');
 
+// v6.23: map a failed hub interaction to a plain-English message for the
+// buyer. Raw Discord API errors must never reach the user — 10008 only
+// ever means the shop window is gone (deleted/expired), and the purchase
+// itself may already have succeeded by then. Returns null when no reply
+// should be attempted at all (interaction already acknowledged).
+function friendlyHubError(err) {
+  if (!err) return '❌ Something went wrong. Please try again.';
+  if (err.code === 40060) return null; // already acknowledged
+  if (err.code === 10008) {
+    return '⚠️ The shop window expired before it could update. Your purchase may still have gone through — check your balance or your roles, or open the shop again. If coins were taken but nothing arrived, ask an admin to check your order.';
+  }
+  if (err.code === 10062) {
+    return '⚠️ This shop window expired. Please open the shop again.';
+  }
+  return '❌ Something went wrong. Please try again — if coins were taken, ask an admin to check your order.';
+}
+
 class EconomyHubManager {
   async startSession(interaction, initialView = 'HOME') {
     const user = interaction.user;
@@ -251,11 +268,16 @@ class EconomyHubManager {
       return { embeds: [embeds.buildHomeEmbed(user, guild, ecoProfile, currentSettings)], components: [components.buildNavigationRow('home')] };
     };
 
-    // Initial Reply
+    // Initial Reply — v6.23: noAutoDelete. This message hosts a live
+    // 5-minute collector; the default 15s auto-delete in interactionReply
+    // used to delete the shop window while the user was still browsing,
+    // so every later click threw 10008. The collector's own 'end'
+    // handler retires the message (expired embed) when the session ends.
     const initialPayload = renderPayload();
     const message = await interactionReply.reply(interaction, {
       ...initialPayload,
-      fetchReply: true
+      fetchReply: true,
+      noAutoDelete: true
     });
 
     // Component Collector (5 minutes timeout)
@@ -385,10 +407,19 @@ class EconomyHubManager {
             state.view = 'SHOP_CATEGORIES';
             await i.update({ embeds: [pendingEmbed], components: [navRow] });
           } else {
+            // v6.23: the hub message is EPHEMERAL, so it must be edited
+            // through the interaction webhook (i.update), NOT through the
+            // REST channel-message endpoint (i.message.edit) — Discord
+            // rejects that for ephemeral messages with 10008 "Unknown
+            // Message", which is exactly the error buyers saw even though
+            // the purchase itself had already succeeded (coins deducted,
+            // role granted, order completed). And once i.update() has
+            // acknowledged the interaction, the confirmation must go out
+            // as a followUp — a second reply() would throw 40060.
             const successEmbed = embeds.buildPurchaseSuccessEmbed(guild, item, updatedEco.coins, item.roleId ? true : false, currentSettings);
             state.view = 'SHOP_CATEGORIES';
-            await i.message.edit({ embeds: [successEmbed], components: [navRow] });
-            await interactionReply.reply(i, {
+            await i.update({ embeds: [successEmbed], components: [navRow] });
+            await interactionReply.followUp(i, {
               content: `🎉 **Purchase Confirmed!** You have successfully purchased **${item.name}**!`,
               ephemeral: true
             });
@@ -481,8 +512,22 @@ class EconomyHubManager {
 
       } catch (err) {
         console.error('[EconomyHubManager] Error processing interaction:', err);
-        if (!i.replied && !i.deferred) {
-          await interactionReply.reply(i, { content: `❌ Error: ${err.message}`, ephemeral: true });
+        // v6.23: never surface a raw Discord API error to the buyer —
+        // "Unknown Message" (10008) only ever meant the shop window was
+        // gone, and the purchase itself may already have succeeded.
+        const friendly = friendlyHubError(err);
+        if (friendly) {
+          try {
+            if (!i.replied && !i.deferred) {
+              await interactionReply.reply(i, { content: friendly, ephemeral: true });
+            } else {
+              await interactionReply.followUp(i, { content: friendly, ephemeral: true });
+            }
+          } catch (e) {
+            // Interaction is gone entirely (expired/deleted) — nothing
+            // left to tell the user; the error is already logged above.
+            console.error('[EconomyHubManager] Could not send error reply:', e.message);
+          }
         }
       }
     });

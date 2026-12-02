@@ -112,6 +112,23 @@ const { startApiServer } = require('./api');
 
 (async () => {
   try {
+    // v6.22: if the local DB was wiped by a redeploy (Wispbyte replaces
+    // the server files with a fresh repo copy on every push), restore the
+    // latest Discord backup BEFORE the database initialises — otherwise
+    // init() creates a fresh empty DB and the data is lost. Never throws;
+    // a failed restore just boots fresh like today.
+    try {
+      const discordBackup = require('./utils/discordBackup');
+      const res = await discordBackup.restoreFromDiscordIfNeeded();
+      if (res.restored) {
+        console.log(`[Startup] Restored database from Discord backup (message ${res.messageId}, ${res.bytes} bytes, ${res.tables} tables).`);
+      } else {
+        console.log(`[Startup] No Discord restore needed/available (${res.reason}).`);
+      }
+    } catch (err) {
+      console.warn('[Startup] Discord restore check failed, booting fresh:', err.message);
+    }
+
     // Initialize WebAssembly sql.js database first
     await database.init();
 
@@ -412,6 +429,29 @@ const { startApiServer } = require('./api');
         console.error('[ActivityFeed] Error in userLevelUp feed subscriber:', err.message);
       }
     });
+
+    // v6.22: graceful shutdown — Docker/Wispbyte sends SIGTERM on
+    // stop/restart. Flush the DB and upload one last Discord backup so
+    // the next boot restores it, capped at 8s so shutdown never hangs.
+    let shuttingDown = false;
+    const gracefulShutdown = async (signal) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      console.log(`[Shutdown] ${signal} received — saving database and uploading a final backup...`);
+      try { database.sqlite.save(); } catch (err) {
+        console.warn('[Shutdown] DB flush failed:', err.message);
+      }
+      try {
+        const discordBackup = require('./utils/discordBackup');
+        const res = await discordBackup.uploadNow(client);
+        console.log(`[Shutdown] Final backup: ${res.ok ? `uploaded (message ${res.messageId})` : `skipped (${res.reason})`}.`);
+      } catch (err) {
+        console.warn('[Shutdown] Final backup failed:', err.message);
+      }
+      process.exit(0);
+    };
+    process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));
+    process.once('SIGINT', () => gracefulShutdown('SIGINT'));
 
     // Global safety nets
     process.on('unhandledRejection', (reason) => {
