@@ -92,17 +92,14 @@ module.exports = {
       console.error('[Ready] Reminder worker failed to start:', err.message);
     }
 
-    // Start Board Repost Worker (v6.19, sweep every 30 min, reposts
-    // the #daily / #shop / #leaderboard / #quest boards fresh at most
-    // once per 2 hours per guild, so the channels never feel empty)
-    try {
-      const boardRepostService = require('../plugins/economy/services/BoardRepostService');
-      if (boardRepostService && typeof boardRepostService.startSchedulerWorker === 'function') {
-        boardRepostService.startSchedulerWorker(client);
-      }
-    } catch (err) {
-      console.error('[Ready] Board repost worker failed to start:', err.message);
-    }
+    // v6.27: the timed board-repost worker (v6.19 — 30-min sweep,
+    // fresh board + pin at most once per 2h) is REMOVED. It was the
+    // spam the user reported (48 board messages + 48 pin notices a
+    // day across the 4 board channels). Boards now refresh silently
+    // in place (hourly workers above) and repost fresh ONLY after
+    // 5 real activity messages, via BoardRepostService.onMessage
+    // (plugins/economy/events/boardMessageCounter.js). No worker
+    // to start here anymore.
 
     // Start Discord Database Backup Worker (v6.22, hourly upload of
     // data/vishwa.db to the private #vishwa-backups channel, so a

@@ -1,53 +1,47 @@
 /**
  * BoardRepostService.js
  * -----------------------------------------------------------------------
- * Fresh board reposts (Vishwa Bot v6.19).
+ * Board reposts (Vishwa Bot v6.19, reworked v6.27).
  *
- * The user asked (2 Dec 2026, with screenshots): in #daily, #shop,
- * #leaderboard and #quest the BOARD ITSELF should be sent fresh every
- * 1–2 hours, so the channels never feel empty and the board never sits
- * scrolled-up and stale. The v6.17 plain-text reminders in #daily /
- * #quest stay as they are — this repost is IN ADDITION to them.
+ * v6.19 (2 Dec 2026): the user asked for the boards in #daily, #shop,
+ * #leaderboard and #quest to be sent fresh every 1–2 hours so the
+ * channels never feel empty. A 30-min sweep reposted all four boards
+ * at most once per 2 hours (post fresh copy, pin it, delete the old
+ * one) — and every repost left a "pinned a message" system notice.
  *
- * One scheduler job (every 30 minutes, same sweep cadence as the
- * ReminderService) that, at most once per 2 hours per guild, reposts
- * all four boards: post a FRESH copy of the current board (same embed
- * + same buttons), pin it, then delete the previous board message(s)
- * so there is exactly one board per channel. The stored board message
- * ID is updated by the repost, so the existing hourly edit-in-place
- * refresh keeps working on the new message.
+ * v6.27 (2 Dec 2026): the user came back — "why the bot always
+ * sending message and pinning the message? ... many of the things
+ * are pinned" across all the chats. The 2h timed repost was the
+ * spam: 4 boards x 12 reposts a day = 48 fresh board messages +
+ * 48 pin notices a day, and the v6.24 counter counted the bot's own
+ * reminders and reposts, so its own traffic triggered even more
+ * reposts. So the TIMED repost is REMOVED entirely: no sweep, no
+ * timer, no timed pinning. What stays:
+ *   - The hourly SILENT edit-in-place refresh (EconomyPanel,
+ *     ShopPanel, LeaderboardService, QuestPanel via quest activity)
+ *     keeps every board's numbers fresh without posting anything.
+ *   - The v6.24 activity counter: when 5 REAL activity messages
+ *     (purchases, claims, quest announcements, leaderboard posts)
+ *     bury a board, it is reposted fresh at the bottom and pinned
+ *     exactly once — so there is still exactly one pinned board
+ *     per channel, but only when real activity earned it.
+ *   - The counter counts ONLY real activity now. Excluded: the
+ *     bot's own daily reminder (every 2h — the main self-feeding
+ *     source), the board message itself, board reposts, and pin /
+ *     system notices. The counter can no longer feed on the bot's
+ *     own timer traffic.
  *
- * Post-first ordering is deliberate (same reasoning as the services
- * below): if the send fails, the old board stays in place and the
- * repost simply retries on the next sweep; deleting first would risk
- * leaving the channel board-less.
+ * Post-first ordering is deliberate: if the send fails, the old
+ * board stays in place and the counter simply retries on the next
+ * 5 activity messages; deleting first would risk leaving the
+ * channel board-less.
  *
- * Two guards stop bursts and duplicates (same bug class as the
- * pre-v6.16 YouTube re-posts — the DB is wiped on every redeploy):
- *   1. Stored timestamp `guild_configs.board_repost_last_at` — the
- *      sweep reposts a guild at most once per 2 hours.
- *   2. Channel history — if a board with the exact title was posted
- *      in the last ~90 minutes, that board is already fresh and is
- *      skipped. History unreadable → skip that board this tick,
- *      never post blind.
- * A failed board (missing channel/permissions) logs a warning and
- * the other three still repost — never a crash, never a retry storm.
- *
- * v6.24 — "board stays at the bottom": the 2h sweep is not enough
- * when a channel is busy. Every shop purchase posts a confirmation,
- * every quest claim posts a message, and after a few of those the
- * board (with its Browse buttons) is buried — users have to scroll
- * up to find the shop/quest options. So, per board channel, this
- * service also counts bot-authored channel messages that arrive
- * AFTER the current board was posted; when the count reaches
- * BOARD_REPOST_MESSAGE_THRESHOLD (5), it reposts that channel's
- * board fresh via the SAME repostBoard path as the sweep, then
- * resets the counter. The board message itself is never counted
- * (stored message ID + exact embed title are both excluded), user
- * messages do not count, and ephemeral follow-ups never fire
- * messageCreate so they cannot count either. The 2h sweep resets
- * the counter whenever it reposts; counters are in-memory, so a
- * restart starts them at 0 (boot adopt/refresh resets them too).
+ * Counters are in-memory (Map, key `guildId:channelId`) — a
+ * restart starts them at 0, which is always safe. A per-channel
+ * in-flight Set stops concurrent 5th messages double-reposting:
+ * count + threshold check + in-flight claim happen synchronously
+ * with no await between them. A failed repost also resets the
+ * counter and only logs — no retry storm.
  * -----------------------------------------------------------------------
  */
 
@@ -55,12 +49,9 @@ const container = require('../../../utils/container');
 const database = require('../../../utils/database');
 const { findChannelByName } = require('../../../utils/channelLock');
 
-const CHECK_INTERVAL_MS = 30 * 60 * 1000; // sweep every 30 minutes
-const REPOST_INTERVAL_MS = 2 * 60 * 60 * 1000; // repost at most once per 2h
-const FRESH_WINDOW_MS = 90 * 60 * 1000; // a board posted <90 min ago is fresh
-const HISTORY_FETCH_LIMIT = 50; // max messages scanned per channel per check
-// v6.24: repost a board after this many bot-authored messages arrive
-// in its channel (the board itself excluded — see onMessage).
+// v6.27: repost a board after this many REAL activity messages
+// arrive in its channel (the board itself, the daily reminder and
+// board reposts excluded — see onMessage).
 const BOARD_REPOST_MESSAGE_THRESHOLD = 5;
 
 class BoardRepostService {
@@ -90,52 +81,6 @@ class BoardRepostService {
 
   getClient() {
     return container.has('client') ? container.resolve('client') : null;
-  }
-
-  /** Does the bot have permission to send embeds in this channel? */
-  canSend(guild, channel) {
-    try {
-      const botMember = guild && guild.members ? guild.members.me : null;
-      if (botMember && channel.permissionsFor) {
-        const perms = channel.permissionsFor(botMember);
-        if (perms && (!perms.has('SendMessages') || !perms.has('EmbedLinks'))) return false;
-      }
-    } catch (e) { /* fall through and try anyway */ }
-    return true;
-  }
-
-  /**
-   * Newest timestamp (ms) of a bot-authored message in the channel
-   * whose first embed title EXACTLY equals `exactTitle`.
-   * Returns -1 when no such message is found in the last
-   * HISTORY_FETCH_LIMIT messages, null when the history could not be
-   * read at all (caller must skip the tick, never post blind).
-   * @param {import('discord.js').TextChannel} channel
-   * @param {string} exactTitle
-   * @returns {Promise<number|null>}
-   */
-  async newestBoardTimestamp(channel, exactTitle) {
-    const client = this.getClient();
-    const botId = client && client.user ? client.user.id : null;
-    try {
-      if (!channel || !channel.messages || typeof channel.messages.fetch !== 'function') return null;
-      const fetched = await channel.messages.fetch({ limit: HISTORY_FETCH_LIMIT });
-      const values = fetched && typeof fetched.values === 'function' ? [...fetched.values()] : (Array.isArray(fetched) ? fetched : []);
-      let newest = -1;
-      for (const msg of values) {
-        if (!msg) continue;
-        if (botId && msg.author && msg.author.id !== botId) continue;
-        const emb = msg.embeds && msg.embeds[0];
-        if (emb && emb.title && String(emb.title) === exactTitle) {
-          const ts = msg.createdTimestamp || 0;
-          if (ts > newest) newest = ts;
-        }
-      }
-      return newest;
-    } catch (err) {
-      console.warn(`[BoardRepost] History check failed in "#${channel && channel.name}":`, err.message);
-      return null;
-    }
   }
 
   /**
@@ -215,8 +160,9 @@ class BoardRepostService {
 
   /**
    * The four board definitions for a guild (v6.19, extracted v6.24
-   * so the 30-min sweep and the message-count trigger share one
-   * source of truth). Each entry: key, exact embed title, a resolver
+   * so the sweep and the message-count trigger shared one source of
+   * truth; v6.27 — the sweep is gone, only the activity counter
+   * uses these now). Each entry: key, exact embed title, a resolver
    * returning the channel, and a repost() that posts a FRESH board
    * via that panel's own repostBoard (post-first, pin, dedupe).
    * @param {import('discord.js').Guild} guild
@@ -292,20 +238,29 @@ class BoardRepostService {
   }
 
   /**
-   * v6.24 — "board stays at the bottom" (user, 2 Dec 2026 ~14:11 IST).
+   * v6.24 — "board stays at the bottom" (user, 2 Dec 2026 ~14:11 IST),
+   * reworked v6.27 — activity-only counting (user, 2 Dec 2026
+   * ~18:58 IST: the bot was always sending + pinning).
    * Called from the messageCreate flow for EVERY message. Only
-   * bot-authored channel messages in a board channel count: user
-   * messages do not, other bots do not, DMs/system messages do not,
-   * and ephemeral follow-ups never fire messageCreate so they cannot
-   * count. The board message itself is excluded twice (stored
-   * message ID, and exact embed title) — without this the fresh
-   * board the bot just posted would count towards the next repost.
-   * At BOARD_REPOST_MESSAGE_THRESHOLD the board is reposted via the
-   * same repostBoard path as the 2h sweep and the counter resets to
-   * 0. The 5 intervening messages are NOT deleted — the repost only
-   * replaces the old board, so they stay visible above the fresh one.
-   * A failed repost also resets the counter (no retry storm — the
-   * 2h sweep retries, and the next 5 messages trigger again).
+   * REAL ACTIVITY counts: a bot-authored channel message in a board
+   * channel that is a purchase, a claim, a quest announcement or a
+   * leaderboard post. The board message itself is excluded twice
+   * (stored message ID, and exact embed title) — without this the
+   * fresh board the bot just posted would count towards the next
+   * repost. The bot's own daily reminder is excluded (it fires
+   * every 2h and was the main self-feeding source: reminders
+   * counted towards 5, which reposted boards, which posted pin
+   * notices, which...). Pin / system notices never reach here
+   * (`message.system` returns early) and ephemeral follow-ups
+   * never fire messageCreate so they cannot count either. User
+   * messages do not count, other bots do not count.
+   * At BOARD_REPOST_MESSAGE_THRESHOLD the board is reposted via
+   * its panel's repostBoard path (post fresh copy, pin it once,
+   * delete the old board, update the stored ID) and the counter
+   * resets to 0. The 5 intervening messages are NOT deleted — the
+   * repost only replaces the old board, so they stay visible above
+   * the fresh one. A failed repost also resets the counter (no
+   * retry storm — the next 5 activity messages trigger again).
    * @param {import('discord.js').Message} message
    * @param {import('discord.js').Client} client
    */
@@ -330,6 +285,23 @@ class BoardRepostService {
       const firstEmbed = message.embeds && message.embeds[0];
       if (firstEmbed && firstEmbed.title && String(firstEmbed.title) === board.exactTitle) return;
 
+      // v6.27: never count the bot's own daily reminder. It fires
+      // every 2h in #daily and was counting towards the threshold,
+      // so the bot reposted boards because of its own timer traffic.
+      // Single source of truth is ReminderService.DAILY_REMINDER_MARKER
+      // (lazy require — same defensive pattern as the panel requires
+      // below); the literal fallback keeps the exclusion working even
+      // if that module ever fails to load.
+      let reminderMarker = 'Daily rewards are ready';
+      try {
+        const reminderService = require('./ReminderService');
+        if (reminderService && reminderService.DAILY_REMINDER_MARKER) {
+          reminderMarker = reminderService.DAILY_REMINDER_MARKER;
+        }
+      } catch (e) { /* fall back to the literal marker above */ }
+      const content = typeof message.content === 'string' ? message.content : '';
+      if (reminderMarker && content.includes(reminderMarker)) return;
+
       // Count + threshold check + in-flight set happen synchronously
       // (no await between them), so concurrent messages cannot
       // double-trigger: the first one to hit the threshold resets the
@@ -346,9 +318,9 @@ class BoardRepostService {
       try {
         const newMsg = await board.repost();
         if (newMsg) {
-          console.log(`[BoardRepost] Reposted #${channel.name} board after ${BOARD_REPOST_MESSAGE_THRESHOLD} bot messages (guild ${guild.id}).`);
+          console.log(`[BoardRepost] Reposted #${channel.name} board after ${BOARD_REPOST_MESSAGE_THRESHOLD} activity messages (guild ${guild.id}).`);
         } else {
-          console.warn(`[BoardRepost] Message-count repost returned nothing in #${channel.name} (guild ${guild.id}) — counter reset, the next ${BOARD_REPOST_MESSAGE_THRESHOLD} bot messages will try again.`);
+          console.warn(`[BoardRepost] Message-count repost returned nothing in #${channel.name} (guild ${guild.id}) — counter reset, the next ${BOARD_REPOST_MESSAGE_THRESHOLD} activity messages will try again.`);
         }
       } catch (err) {
         console.error(`[BoardRepost] Message-count repost failed in #${channel.name} (guild ${guild.id}):`, err.message);
@@ -360,103 +332,7 @@ class BoardRepostService {
     }
   }
 
-  /**
-   * One sweep over all guilds: repost the four boards at most once
-   * per REPOST_INTERVAL_MS per guild. `now` is injectable for tests.
-   * @param {import('discord.js').Client} client
-   * @param {number} [now=Date.now()]
-   * @returns {Promise<{reposted:number, skipped:number, failed:number}>}
-   */
-  async runBoardReposts(client, now = Date.now()) {
-    const result = { reposted: 0, skipped: 0, failed: 0 };
-    if (!client || !client.guilds) return result;
-    const db = this.getDb();
-
-    for (const [guildId, guild] of client.guilds.cache) {
-      try {
-        let lastRepost = null;
-        try {
-          const config = db.configs.get(guildId);
-          lastRepost = config ? config.boardRepostLastAt : null;
-        } catch (e) { lastRepost = null; }
-        if (lastRepost && now - lastRepost < REPOST_INTERVAL_MS) continue;
-
-        const boards = this.getBoardDefinitions(guild, client);
-
-        let repostedAny = false;
-        for (const board of boards) {
-          try {
-            const channel = await board.resolve();
-            if (!channel) {
-              console.warn(`[BoardRepost] No #${board.key} channel in guild ${guildId} — skipping ${board.key} repost.`);
-              result.failed += 1;
-              continue;
-            }
-            if (!this.canSend(guild, channel)) {
-              console.warn(`[BoardRepost] Missing SendMessages/EmbedLinks in #${channel.name} (guild ${guildId}) — skipping ${board.key} repost.`);
-              result.failed += 1;
-              continue;
-            }
-            const lastTs = await this.newestBoardTimestamp(channel, board.exactTitle);
-            if (lastTs === null) {
-              console.log(`[BoardRepost] #${channel.name} history unreadable in guild ${guildId} — skipping ${board.key} repost this tick.`);
-              result.skipped += 1;
-              continue;
-            }
-            if (lastTs !== -1 && now - lastTs < FRESH_WINDOW_MS) {
-              result.skipped += 1;
-              continue;
-            }
-            const newMsg = await board.repost();
-            if (newMsg) {
-              repostedAny = true;
-              result.reposted += 1;
-              // v6.24: a fresh board just posted — the message count
-              // since it starts over at 0.
-              this.resetMessageCount(guildId, channel.id);
-            } else {
-              result.failed += 1;
-            }
-          } catch (err) {
-            console.error(`[BoardRepost] ${board.key} repost failed for guild ${guildId}:`, err.message);
-            result.failed += 1;
-          }
-        }
-
-        if (repostedAny) {
-          try { db.configs.update(guildId, { boardRepostLastAt: now }); } catch (e) { /* best effort */ }
-        }
-      } catch (err) {
-        console.error(`[BoardRepost] Board repost sweep failed for guild ${guildId}:`, err.message);
-      }
-    }
-    return result;
-  }
-
-  /**
-   * Start the board-repost worker. Runs once immediately on startup
-   * (the two guards make a restart safe — an old board is reposted
-   * once, a fresh board is left alone), then every CHECK_INTERVAL_MS.
-   */
-  startSchedulerWorker(client) {
-    const scheduler = container.has('scheduler') ? container.resolve('scheduler') : null;
-    if (!scheduler) return;
-
-    this.runBoardReposts(client).catch((err) => {
-      console.error('[BoardRepost] Initial board repost sweep failed:', err.message);
-    });
-
-    scheduler.schedule('board-repost-worker', CHECK_INTERVAL_MS, async () => {
-      await this.runBoardReposts(client).catch((err) => {
-        console.error('[BoardRepost] Scheduled board repost sweep failed:', err.message);
-      });
-    }, false);
-  }
 }
 
 module.exports = new BoardRepostService();
-module.exports.CHECK_INTERVAL_MS = CHECK_INTERVAL_MS;
-module.exports.REPOST_INTERVAL_MS = REPOST_INTERVAL_MS;
-module.exports.FRESH_WINDOW_MS = FRESH_WINDOW_MS;
-module.exports.HISTORY_FETCH_LIMIT = HISTORY_FETCH_LIMIT;
 module.exports.BOARD_REPOST_MESSAGE_THRESHOLD = BOARD_REPOST_MESSAGE_THRESHOLD;
