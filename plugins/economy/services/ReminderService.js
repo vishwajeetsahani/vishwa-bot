@@ -18,6 +18,18 @@
  * tick is skipped. A DB wipe on redeploy therefore can never cause a
  * burst of reminders, and a history-fetch failure skips the tick
  * (a reminder is never urgent enough to post blind).
+ *
+ * v6.26 — daily-reminder cleanup: the 2h worker used to post a NEW
+ * reminder every time and never remove the old ones, so #daily filled
+ * with identical reminders (7 in one day, verified live 2 Dec 2026).
+ * Now, before posting a new reminder the worker deletes the previous
+ * one first, so at most ONE reminder is ever visible. The previous
+ * message ID is stored per guild in guild_configs
+ * (daily_reminder_message_id — survives restarts). If no ID is stored
+ * (e.g. after a DB wipe), the worker scans the last 10 messages and
+ * deletes the bot's own stale reminders instead, so it self-heals.
+ * Only the bot's own reminder messages are ever deleted — never the
+ * Economy Board, never a user message. Schedule and text unchanged.
  * -----------------------------------------------------------------------
  */
 
@@ -27,6 +39,7 @@ const { findChannelByName } = require('../../../utils/channelLock');
 
 const CHECK_INTERVAL_MS = 30 * 60 * 1000; // sweep every 30 minutes
 const HISTORY_FETCH_LIMIT = 50; // max messages scanned per channel per check
+const STALE_SCAN_LIMIT = 10; // v6.26: messages scanned for stale reminders when no ID is stored
 const DEFAULT_INTERVAL_MINUTES = 120;
 const MIN_INTERVAL_MINUTES = 30;
 const MAX_INTERVAL_MINUTES = 1440;
@@ -138,6 +151,59 @@ class ReminderService {
   }
 
   /**
+   * v6.26: delete the previous daily reminder so at most one is ever
+   * visible. Two paths, in order:
+   *   1. Stored ID (guild_configs.daily_reminder_message_id): fetch
+   *      that one message and delete it. A missing message (already
+   *      deleted) or a permission error is ignored — the run goes on.
+   *   2. Fallback, only when no ID is stored: scan the last
+   *      STALE_SCAN_LIMIT messages and delete the bot's own messages
+   *      matching the reminder text. This is what cleans up the pile
+   *      left by pre-v6.26 runs (or a DB wipe) on the first new run.
+   * Never deletes anything else: user messages are skipped (author
+   * check) and the Economy Board has no matching content, so it is
+   * never a candidate. Returns how many messages were deleted.
+   * @param {import('discord.js').TextChannel} channel
+   * @param {string|null} storedId
+   * @returns {Promise<number>}
+   */
+  async deletePreviousReminder(channel, storedId) {
+    if (!channel || !channel.messages || typeof channel.messages.fetch !== 'function') return 0;
+    const client = this.getClient();
+    const botId = client && client.user ? client.user.id : null;
+    let deleted = 0;
+
+    if (storedId) {
+      try {
+        const prev = await channel.messages.fetch(storedId).catch(() => null);
+        if (prev) {
+          await prev.delete().catch(() => null);
+          deleted += 1;
+        }
+      } catch (e) { /* already gone / no permission — ignore */ }
+      return deleted;
+    }
+
+    // No stored ID — self-heal by scanning recent history.
+    try {
+      const fetched = await channel.messages.fetch({ limit: STALE_SCAN_LIMIT });
+      const values = fetched && typeof fetched.values === 'function' ? [...fetched.values()] : (Array.isArray(fetched) ? fetched : []);
+      for (const msg of values) {
+        if (!msg) continue;
+        if (botId && msg.author && msg.author.id !== botId) continue;
+        if (typeof msg.content !== 'string' || !msg.content.includes(DAILY_REMINDER_MARKER)) continue;
+        try {
+          await msg.delete();
+          deleted += 1;
+        } catch (e) { /* one stubborn message must not stop the rest */ }
+      }
+    } catch (err) {
+      console.warn(`[Reminder] Stale-reminder scan failed in "#${channel && channel.name}":`, err.message);
+    }
+    return deleted;
+  }
+
+  /**
    * One sweep over all guilds: daily reminder + quest nudge, each at
    * most once per the guild's configured interval.
    * @param {import('discord.js').Client} client
@@ -164,7 +230,15 @@ class ReminderService {
             if (lastTs === null) {
               console.log(`[Reminder] #daily history unreadable in guild ${guildId} — skipping this tick.`);
             } else if (lastTs === -1 || now - lastTs >= intervalMs) {
-              await dailyChannel.send({ content: DAILY_REMINDER_TEXT });
+              // v6.26: delete the previous reminder FIRST so at most
+              // one is ever visible, then post and store the new ID.
+              const storedId = config ? config.dailyReminderMessageId : null;
+              const cleaned = await this.deletePreviousReminder(dailyChannel, storedId);
+              if (cleaned > 0) console.log(`[Reminder] Deleted ${cleaned} previous daily reminder(s) in guild ${guildId}.`);
+              const sent = await dailyChannel.send({ content: DAILY_REMINDER_TEXT });
+              try {
+                if (sent && sent.id) db.configs.update(guildId, { dailyReminderMessageId: sent.id });
+              } catch (e) { /* storing the ID is best-effort; next run self-heals via the scan */ }
               console.log(`[Reminder] Posted daily reminder in guild ${guildId}.`);
             }
           }

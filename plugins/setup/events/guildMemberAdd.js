@@ -9,6 +9,7 @@
  */
 
 const container = require('../../../utils/container');
+const { MAINTENANCE_NOTICE } = require('../../../utils/verificationService');
 
 module.exports = {
   name: 'guildMemberAdd',
@@ -44,10 +45,18 @@ module.exports = {
       }
       if (welcomeChannel) {
           const rawMessage = config.welcomeMessage || "🎮 Welcome {user} to **{server}** — you're member #{membercount}!\nFirst: click ✅ Verify in <#1577318996716290179> to unlock the server, then pick your roles in <#1577389339581612163> and check <#1529121896602533888> for the latest MLBB leaks & events. GLHF! 🏆";
-          const formattedMessage = rawMessage
+          let formattedMessage = rawMessage
             .replace(/{user}/g, member.toString())
             .replace(/{server}/g, guild.name)
             .replace(/{membercount}/g, guild.memberCount.toString());
+
+          // v6.26: maintenance notice — same words as the #verify panel
+          // banner. Appended only while maintenance is ON; the Option A
+          // welcome text itself is never edited, so turning maintenance
+          // off restores the exact original message.
+          if (config.maintenanceMode) {
+            formattedMessage += `\n\n${MAINTENANCE_NOTICE}`;
+          }
 
           // Render welcome card image using ImageService
           const cardConfig = db.cards.get(guild.id);

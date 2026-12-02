@@ -177,6 +177,7 @@ First: click ✅ Verify in <#1577318996716290179> to unlock the server, then pic
         daily_channel_id TEXT DEFAULT NULL,
         daily_reminder_enabled BOOLEAN DEFAULT 1,
         daily_reminder_interval_minutes INTEGER DEFAULT 120,
+        daily_reminder_message_id TEXT DEFAULT NULL,
         board_repost_last_at INTEGER DEFAULT NULL,
         admin_log_channel_id TEXT DEFAULT NULL,
         verify_channel_id TEXT DEFAULT NULL,
@@ -187,6 +188,7 @@ First: click ✅ Verify in <#1577318996716290179> to unlock the server, then pic
         role_pick_message_id_mlbb TEXT DEFAULT NULL,
         role_pick_message_id_pings TEXT DEFAULT NULL,
         verification_enabled BOOLEAN DEFAULT 1,
+        maintenance_mode BOOLEAN DEFAULT 0,
         badwords_enabled BOOLEAN DEFAULT 1,
         economy_activity_channel_id TEXT DEFAULT NULL,
         economy_activity_feed_enabled BOOLEAN DEFAULT 1,
@@ -1076,6 +1078,12 @@ First: click ✅ Verify in <#1577318996716290179> to unlock the server, then pic
     try {
       this.db.exec('ALTER TABLE guild_configs ADD COLUMN admin_log_channel_id TEXT DEFAULT NULL');
     } catch (e) {}
+    // v6.26: maintenance mode (notice for new joiners while the server
+    // is being improved). Column also in the CREATE TABLE above; this
+    // ALTER covers databases created before v6.26.
+    try {
+      this.db.exec('ALTER TABLE guild_configs ADD COLUMN maintenance_mode BOOLEAN DEFAULT 0');
+    } catch (e) {}
     try {
       this.db.exec('ALTER TABLE notification_settings ADD COLUMN mention_role_id TEXT DEFAULT NULL');
     } catch (e) {}
@@ -1163,6 +1171,9 @@ First: click ✅ Verify in <#1577318996716290179> to unlock the server, then pic
     // Defaults ON / every 120 minutes; per-guild toggle + interval.
     try { this.db.exec('ALTER TABLE guild_configs ADD COLUMN daily_reminder_enabled BOOLEAN DEFAULT 1'); } catch (e) {}
     try { this.db.exec('ALTER TABLE guild_configs ADD COLUMN daily_reminder_interval_minutes INTEGER DEFAULT 120'); } catch (e) {}
+    // v6.26: last daily-reminder message ID, so the next reminder can
+    // delete the previous one first (at most one reminder visible).
+    try { this.db.exec('ALTER TABLE guild_configs ADD COLUMN daily_reminder_message_id TEXT DEFAULT NULL'); } catch (e) {}
     // v6.19: board-repost last-run timestamp (BoardRepostService).
     // Epoch ms of the last sweep that reposted at least one board.
     try { this.db.exec('ALTER TABLE guild_configs ADD COLUMN board_repost_last_at INTEGER DEFAULT NULL'); } catch (e) {}
@@ -1388,6 +1399,7 @@ class GuildConfigRepository {
     this.updateDailyChannel = db.prepare('UPDATE guild_configs SET daily_channel_id = ? WHERE guild_id = ?');
     this.updateDailyReminderEnabled = db.prepare('UPDATE guild_configs SET daily_reminder_enabled = ? WHERE guild_id = ?');
     this.updateDailyReminderInterval = db.prepare('UPDATE guild_configs SET daily_reminder_interval_minutes = ? WHERE guild_id = ?');
+    this.updateDailyReminderMessage = db.prepare('UPDATE guild_configs SET daily_reminder_message_id = ? WHERE guild_id = ?');
     this.updateBoardRepostLastAt = db.prepare('UPDATE guild_configs SET board_repost_last_at = ? WHERE guild_id = ?');
     this.updateAdminLogChannel = db.prepare('UPDATE guild_configs SET admin_log_channel_id = ? WHERE guild_id = ?');
     this.updateVerifyChannel = db.prepare('UPDATE guild_configs SET verify_channel_id = ? WHERE guild_id = ?');
@@ -1398,6 +1410,7 @@ class GuildConfigRepository {
     this.updateRolePickMessageMlbb = db.prepare('UPDATE guild_configs SET role_pick_message_id_mlbb = ? WHERE guild_id = ?');
     this.updateRolePickMessagePings = db.prepare('UPDATE guild_configs SET role_pick_message_id_pings = ? WHERE guild_id = ?');
     this.updateVerificationEnabled = db.prepare('UPDATE guild_configs SET verification_enabled = ? WHERE guild_id = ?');
+    this.updateMaintenanceMode = db.prepare('UPDATE guild_configs SET maintenance_mode = ? WHERE guild_id = ?');
     this.updateBadwordsEnabled = db.prepare('UPDATE guild_configs SET badwords_enabled = ? WHERE guild_id = ?');
     this.updateAutoDeleteEnabled = db.prepare('UPDATE guild_configs SET auto_delete_enabled = ? WHERE guild_id = ?');
     this.updateAutoDeleteDelay = db.prepare('UPDATE guild_configs SET auto_delete_delay = ? WHERE guild_id = ?');
@@ -1455,6 +1468,7 @@ class GuildConfigRepository {
       if (updates.dailyChannel !== undefined) totalChanges += (this.updateDailyChannel.run(updates.dailyChannel, guildId)?.changes || 0);
       if (updates.dailyReminderEnabled !== undefined) totalChanges += (this.updateDailyReminderEnabled.run(updates.dailyReminderEnabled ? 1 : 0, guildId)?.changes || 0);
       if (updates.dailyReminderIntervalMinutes !== undefined) totalChanges += (this.updateDailyReminderInterval.run(Math.max(30, Math.min(1440, parseInt(updates.dailyReminderIntervalMinutes) || 120)), guildId)?.changes || 0);
+      if (updates.dailyReminderMessageId !== undefined) totalChanges += (this.updateDailyReminderMessage.run(updates.dailyReminderMessageId, guildId)?.changes || 0);
       if (updates.boardRepostLastAt !== undefined) totalChanges += (this.updateBoardRepostLastAt.run(updates.boardRepostLastAt, guildId)?.changes || 0);
       if (updates.adminLogChannel !== undefined) totalChanges += (this.updateAdminLogChannel.run(updates.adminLogChannel, guildId)?.changes || 0);
       if (updates.verifyChannel !== undefined) totalChanges += (this.updateVerifyChannel.run(updates.verifyChannel, guildId)?.changes || 0);
@@ -1465,6 +1479,7 @@ class GuildConfigRepository {
       if (updates.rolePickMessageMlbb !== undefined) totalChanges += (this.updateRolePickMessageMlbb.run(updates.rolePickMessageMlbb, guildId)?.changes || 0);
       if (updates.rolePickMessagePings !== undefined) totalChanges += (this.updateRolePickMessagePings.run(updates.rolePickMessagePings, guildId)?.changes || 0);
       if (updates.verificationEnabled !== undefined) totalChanges += (this.updateVerificationEnabled.run(updates.verificationEnabled ? 1 : 0, guildId)?.changes || 0);
+      if (updates.maintenanceMode !== undefined) totalChanges += (this.updateMaintenanceMode.run(updates.maintenanceMode ? 1 : 0, guildId)?.changes || 0);
       if (updates.badwordsEnabled !== undefined) totalChanges += (this.updateBadwordsEnabled.run(updates.badwordsEnabled ? 1 : 0, guildId)?.changes || 0);
       if (updates.autoDeleteEnabled !== undefined) totalChanges += (this.updateAutoDeleteEnabled.run(updates.autoDeleteEnabled ? 1 : 0, guildId)?.changes || 0);
       if (updates.autoDeleteDelay !== undefined) totalChanges += (this.updateAutoDeleteDelay.run(updates.autoDeleteDelay, guildId)?.changes || 0);
@@ -1532,6 +1547,7 @@ class GuildConfigRepository {
       dailyChannel: row.daily_channel_id,
       dailyReminderEnabled: row.daily_reminder_enabled === undefined ? true : !!row.daily_reminder_enabled,
       dailyReminderIntervalMinutes: row.daily_reminder_interval_minutes ?? 120,
+      dailyReminderMessageId: row.daily_reminder_message_id ?? null,
       boardRepostLastAt: row.board_repost_last_at ?? null,
       adminLogChannel: row.admin_log_channel_id,
       verifyChannel: row.verify_channel_id,
@@ -1542,6 +1558,7 @@ class GuildConfigRepository {
       rolePickMessageMlbb: row.role_pick_message_id_mlbb,
       rolePickMessagePings: row.role_pick_message_id_pings,
       verificationEnabled: row.verification_enabled === undefined ? true : !!row.verification_enabled,
+      maintenanceMode: !!row.maintenance_mode,
       badwordsEnabled: row.badwords_enabled === undefined ? true : !!row.badwords_enabled,
       autoDeleteEnabled: !!row.auto_delete_enabled,
       autoDeleteDelay: row.auto_delete_delay,

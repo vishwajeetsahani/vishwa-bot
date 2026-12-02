@@ -46,6 +46,46 @@ const { adoptPinnedBoard } = require('./panelAdopt');
 const VERIFY_BUTTON_ID = 'verify_member';
 const VERIFY_EMBED_TITLE = '✅ Server Verification';
 
+/**
+ * v6.26 — maintenance notice. Shown to new joiners while the server
+ * is being improved (user is introducing the server in a video).
+ * It is a NOTICE ONLY: verification and channel access are unchanged.
+ * The same text is used in the #verify panel and appended to the
+ * welcome message, so a new joiner hears the same thing twice at
+ * most, in the same words.
+ */
+const MAINTENANCE_NOTICE = '🛠️ **This server is under maintenance** — we\'re improving things! You can still verify and look around, but some things may change. Please be patient — thank you!';
+
+/**
+ * Build the verify panel embed description. `maintenanceOn` inserts
+ * the maintenance banner right under the welcome line; when it is
+ * false the text is byte-for-byte the pre-v6.26 panel text.
+ * Exported for tests — the panel must never change wording by
+ * accident when maintenance is off.
+ * @param {string} guildName
+ * @param {boolean} maintenanceOn
+ * @returns {string}
+ */
+function buildVerifyPanelDescription(guildName, maintenanceOn) {
+  const base =
+    `Welcome to **${guildName}**! 👋\n\n` +
+    `Before you can see the other channels, please verify that you are a real person:\n\n` +
+    `**1.** Click the **✅ Verify Me** button below.\n` +
+    `**2.** Your Discord account must have a **verified email** — if it doesn't, Discord will not let you in. Verify your email in Discord Settings first, then click Verify again.\n\n` +
+    `⚠️ **Do not chat here** — click ✅ Verify Me below to verify. Anyone who sends a message in this channel will be instantly muted for 10 minutes.\n\n` +
+    `Once verified you will get access to the whole server. Enjoy! 🎮`;
+  if (!maintenanceOn) return base;
+  return (
+    `Welcome to **${guildName}**! 👋\n\n` +
+    `${MAINTENANCE_NOTICE}\n\n` +
+    `Before you can see the other channels, please verify that you are a real person:\n\n` +
+    `**1.** Click the **✅ Verify Me** button below.\n` +
+    `**2.** Your Discord account must have a **verified email** — if it doesn't, Discord will not let you in. Verify your email in Discord Settings first, then click Verify again.\n\n` +
+    `⚠️ **Do not chat here** — click ✅ Verify Me below to verify. Anyone who sends a message in this channel will be instantly muted for 10 minutes.\n\n` +
+    `Once verified you will get access to the whole server. Enjoy! 🎮`
+  );
+}
+
 function getDb() {
   try {
     const container = require('./container');
@@ -132,8 +172,9 @@ async function ensureVerifyPanel(client, guild) {
   }
 
   let message = null;
+  let config = null;
   try {
-    const config = db.configs.get(guild.id);
+    config = db.configs.get(guild.id);
     if (config && config.verifyMessageId) {
       message = await channel.messages.fetch(config.verifyMessageId).catch(() => null);
     }
@@ -149,14 +190,10 @@ async function ensureVerifyPanel(client, guild) {
   const embed = new EmbedBuilder()
     .setColor(0x5865F2)
     .setTitle(VERIFY_EMBED_TITLE)
-    .setDescription(
-      `Welcome to **${guild.name}**! 👋\n\n` +
-      `Before you can see the other channels, please verify that you are a real person:\n\n` +
-      `**1.** Click the **✅ Verify Me** button below.\n` +
-      `**2.** Your Discord account must have a **verified email** — if it doesn't, Discord will not let you in. Verify your email in Discord Settings first, then click Verify again.\n\n` +
-      `⚠️ **Do not chat here** — click ✅ Verify Me below to verify. Anyone who sends a message in this channel will be instantly muted for 10 minutes.\n\n` +
-      `Once verified you will get access to the whole server. Enjoy! 🎮`
-    )
+    // v6.26: the panel render reads the stored maintenance setting,
+    // so a restart while maintenance is ON keeps the banner and a
+    // restart while OFF never adds it. Default is OFF (no setting).
+    .setDescription(buildVerifyPanelDescription(guild.name, !!(config && config.maintenanceMode)))
     .setFooter({ text: 'Vyntrix Plays MLBB • Verification • Vishwa Bot' })
     .setTimestamp();
 
@@ -279,6 +316,8 @@ async function handleVerifyButton(interaction, client) {
 module.exports = {
   VERIFY_BUTTON_ID,
   VERIFY_EMBED_TITLE,
+  MAINTENANCE_NOTICE,
+  buildVerifyPanelDescription,
   ensureVerifyPanel,
   handleVerifyButton,
   ensureGuildVerificationLevel,

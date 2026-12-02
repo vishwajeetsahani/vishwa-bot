@@ -185,7 +185,7 @@ class QuestPanel {
           inline: true
         }
       )
-      .setFooter({ text: 'Vytrix Plays MLBB Quest Engine • Live Tracking' })
+      .setFooter({ text: 'Vyntrix Plays MLBB Quest Engine • Live Tracking' })
       .setTimestamp();
 
     // Create the ActionRow with buttons
