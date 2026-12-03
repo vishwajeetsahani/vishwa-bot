@@ -1,6 +1,23 @@
 /**
  * FunService.js
  * -----------------------------------------------------------------------
+ * v6.36 (3 Dec 2026): the quiz double-post. The user reported the
+ * quiz "not ongoing" — the check (5:50–5:53 PM) found no quiz
+ * between the 5:33 PM restart and 5:51 PM, then TWO quizzes at once
+ * at 5:51 PM. Two causes, both in this file: (1) the first-run quiz
+ * timer (10 min after boot) and the scheduler's first quiz (also
+ * 10 min — setInterval fires after the interval) coincided, so
+ * both posted in the same minute; the gap before that was the v6.35
+ * restart at ~5:40 PM killing the 5:33 process's pending first-run
+ * quiz (due ~5:43 PM). (2) the "one live quiz" guard did not stop
+ * the double: postQuiz set the active entry only AFTER the send
+ * resolved, so two simultaneous calls both passed the `has` check.
+ * Fix: the first-run quiz timer is gone (the scheduler alone posts
+ * the first quiz 10 min after boot, then every 10 min), and
+ * postQuiz now claims the live-quiz slot BEFORE the send (a failed
+ * send releases it again). The first-run joke stays (5 min, no
+ * clash with the scheduler's 10-min first fire).
+ *
  * v6.34 (3 Dec 2026): lootbox drops in #general (user, 3 Dec 2026:
  * "Add this in loot box things like drop things and in the channel
  * like it appear in general sometime and player need to click it
@@ -72,7 +89,10 @@ const FUN_GUILD_ID = '1529107655573110844'; // Vyntrix Plays MLBB — the user's
 const JOKE_INTERVAL_MS = 10 * 60 * 1000; // v6.33: a joke every 10 min (was 8h)
 const QUIZ_INTERVAL_MS = 10 * 60 * 1000; // v6.33: a quiz every 10 min (was 24h)
 const JOKE_FIRST_RUN_MS = 5 * 60 * 1000; // first joke 5 min after boot
-const QUIZ_FIRST_RUN_MS = 10 * 60 * 1000; // first quiz 10 min after boot
+// v6.36: QUIZ_FIRST_RUN_MS was removed — the first-run quiz timer
+// (10 min) coincided with the scheduler's first quiz (10 min) and
+// posted two quizzes at once. The scheduler alone posts the first
+// quiz 10 min after boot.
 const QUIZ_COINS = 100;
 const QUIZ_XP = 50;
 // v6.33: with a quiz every 10 min one player could win 144 quizzes a
@@ -329,9 +349,12 @@ class FunService {
       setTimeout(() => {
         this.postJoke(client, guild).catch((err) => console.error('[Fun] First joke failed:', err.message));
       }, JOKE_FIRST_RUN_MS);
-      setTimeout(() => {
-        this.postQuiz(client, guild).catch((err) => console.error('[Fun] First quiz failed:', err.message));
-      }, QUIZ_FIRST_RUN_MS);
+      // v6.36: NO first-run quiz timer. There used to be one at 10 min
+      // after boot, but the scheduler's first quiz also fires at 10 min
+      // — the two coincided and posted TWO quizzes at once (5:51 PM
+      // on 3 Dec 2026). The scheduler alone now posts the first quiz
+      // 10 min after boot, then every 10 min. The first-run joke stays
+      // (5 min, no clash with the scheduler's 10-min first fire).
       // v6.34: first lootbox drop 30 min after boot, then a random
       // 1–3h after each drop resolves (claimed or expired).
       setTimeout(() => {
@@ -513,37 +536,52 @@ class FunService {
   async postQuiz(client, guild) {
     if (!guild || !this.isFunGuild(guild.id)) return null;
     if (this.activeQuizzes.has(guild.id)) return null; // one live quiz at a time
+    // v6.36: claim the live-quiz slot SYNCHRONOUSLY here, before any
+    // await. The old code checked `has`, then awaited
+    // ensureQuizChannel, and only set the entry after the send — so
+    // two calls that ran at the same instant (the first-run timer +
+    // the scheduler's first fire, both 10 min after boot) both passed
+    // the check and both posted — the double quiz at 5:51 PM on
+    // 3 Dec 2026. The placeholder is filled in below; a missing
+    // channel or a failed send releases the slot again.
+    const state = {
+      quizId: null,
+      questionIndex: -1,
+      correctIndex: -1,
+      messageId: null,
+      channelId: null,
+      winnerId: null,
+      answered: new Set(),
+      timeout: null,
+    };
+    this.activeQuizzes.set(guild.id, state);
     const channel = await this.ensureQuizChannel(client, guild);
     if (!channel) {
+      this.activeQuizzes.delete(guild.id);
       console.warn(`[Fun] No #quiz channel in "${guild.name}" — quiz skipped.`);
       return null;
     }
     const qIdx = this._nextFromQueue(this.quizQueues, guild.id, QUIZ_QUESTIONS.length);
     const question = QUIZ_QUESTIONS[qIdx];
     const quizId = Date.now().toString(36) + Math.floor(Math.random() * 1000).toString(36);
+    state.quizId = quizId;
+    state.questionIndex = qIdx;
+    state.correctIndex = question.answer;
+    state.channelId = channel.id;
     const row = this._buildQuizRow(question, quizId, false);
     const embed = this._buildQuizEmbed(question, 'open');
     let sent = null;
     try {
       sent = await channel.send({ embeds: [embed], components: [row] });
     } catch (err) {
+      this.activeQuizzes.delete(guild.id);
       console.error(`[Fun] Failed to post quiz in "${guild.name}":`, err.message);
       return null;
     }
-    const state = {
-      quizId,
-      questionIndex: qIdx,
-      correctIndex: question.answer,
-      messageId: sent.id,
-      channelId: channel.id,
-      winnerId: null,
-      answered: new Set(),
-      timeout: null,
-    };
+    state.messageId = sent.id;
     state.timeout = setTimeout(() => {
       this.closeQuiz(client, guild, 'timeout').catch((err) => console.error('[Fun] Quiz timeout close failed:', err.message));
     }, QUIZ_TIMEOUT_MS);
-    this.activeQuizzes.set(guild.id, state);
     console.log(`[Fun] Quiz posted in #${channel.name} (${guild.name}).`);
     return sent;
   }

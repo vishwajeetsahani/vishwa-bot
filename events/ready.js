@@ -125,6 +125,19 @@ module.exports = {
       console.error('[Ready] Fun worker failed to start:', err.message);
     }
 
+    // Resume active giveaways (v6.38) — re-schedules the end timer
+    // for every giveaway that was still running when the bot stopped,
+    // so a deploy mid-giveaway does not kill it. One that already
+    // ended while the bot was down ends immediately.
+    try {
+      const giveawayService = require('../plugins/community/services/GiveawayService');
+      if (giveawayService && typeof giveawayService.resumeAll === 'function') {
+        await giveawayService.resumeAll(client);
+      }
+    } catch (err) {
+      console.error('[Ready] Giveaway resume failed:', err.message);
+    }
+
     // Start YouTube Auto-Notifier (v6.11) — polls the @vyntrixplays RSS
     // feed every 15 min and posts new videos to #youtube (fallback
     // #updates). First run seeds silently, so no old-video spam.

@@ -1183,6 +1183,11 @@ First: click ✅ Verify in <#1577318996716290179> to unlock the server, then pic
     // 0 — with ~1 counted message per 2h it almost never reached 5
     // and the board never reposted. Counts now survive restarts.
     try { this.db.exec(`CREATE TABLE IF NOT EXISTS board_message_counts (guild_id TEXT NOT NULL, channel_id TEXT NOT NULL, count INTEGER DEFAULT 0, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (guild_id, channel_id))`); } catch (e) {}
+    // v6.38: timed giveaways (GiveawayService). The state lives in the
+    // DB so a giveaway survives a bot restart/deploy — resumeAll() on
+    // boot re-schedules the end timer for every active one.
+    try { this.db.exec(`CREATE TABLE IF NOT EXISTS giveaways (id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, channel_id TEXT NOT NULL, message_id TEXT, prize TEXT NOT NULL, ends_at INTEGER NOT NULL, missions_required INTEGER NOT NULL DEFAULT 1, winners_count INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'active', created_by TEXT, created_at INTEGER NOT NULL, ended_at INTEGER, winner_ids TEXT)`); } catch (e) {}
+    try { this.db.exec(`CREATE TABLE IF NOT EXISTS giveaway_entries (giveaway_id TEXT NOT NULL, user_id TEXT NOT NULL, entered_at INTEGER NOT NULL, PRIMARY KEY (giveaway_id, user_id))`); } catch (e) {}
     // v6.19: board-repost last-run timestamp (BoardRepostService).
     // Epoch ms of the last sweep that reposted at least one board.
     try { this.db.exec('ALTER TABLE guild_configs ADD COLUMN board_repost_last_at INTEGER DEFAULT NULL'); } catch (e) {}
@@ -2036,6 +2041,75 @@ class BoardMessageCountRepository {
   }
 }
 
+class GiveawayRepository {
+  constructor(db) {
+    this.db = db;
+    this.selectStmt = db.prepare('SELECT * FROM giveaways WHERE id = ?');
+    this.selectActiveStmt = db.prepare(`SELECT * FROM giveaways WHERE status = 'active' ORDER BY ends_at ASC`);
+    this.selectActiveGuildStmt = db.prepare(`SELECT * FROM giveaways WHERE status = 'active' AND guild_id = ? ORDER BY ends_at ASC`);
+    this.insertStmt = db.prepare(`
+      INSERT INTO giveaways (id, guild_id, channel_id, message_id, prize, ends_at, missions_required, winners_count, status, created_by, created_at, ended_at, winner_ids)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '[]')
+    `);
+    this.setMessageStmt = db.prepare('UPDATE giveaways SET message_id = ? WHERE id = ?');
+    this.endStmt = db.prepare(`UPDATE giveaways SET status = 'ended', ended_at = ?, winner_ids = ? WHERE id = ?`);
+    this.cancelStmt = db.prepare(`UPDATE giveaways SET status = 'cancelled', ended_at = ? WHERE id = ?`);
+    this.addEntryStmt = db.prepare('INSERT OR IGNORE INTO giveaway_entries (giveaway_id, user_id, entered_at) VALUES (?, ?, ?)');
+    this.hasEntryStmt = db.prepare('SELECT 1 FROM giveaway_entries WHERE giveaway_id = ? AND user_id = ?');
+    this.getEntriesStmt = db.prepare('SELECT user_id FROM giveaway_entries WHERE giveaway_id = ? ORDER BY entered_at ASC');
+  }
+
+  _map(r) {
+    if (!r) return null;
+    let winnerIds = [];
+    try { winnerIds = JSON.parse(r.winner_ids || '[]'); } catch { winnerIds = []; }
+    return {
+      id: r.id, guildId: r.guild_id, channelId: r.channel_id, messageId: r.message_id,
+      prize: r.prize, endsAt: r.ends_at, missionsRequired: r.missions_required,
+      winnersCount: r.winners_count, status: r.status, createdBy: r.created_by,
+      createdAt: r.created_at, endedAt: r.ended_at, winnerIds,
+    };
+  }
+
+  create(g) {
+    this.insertStmt.run(g.id, g.guildId, g.channelId, g.messageId, g.prize, g.endsAt, g.missionsRequired, g.winnersCount, g.status || 'active', g.createdBy || null, g.createdAt || Date.now());
+    return this.get(g.id);
+  }
+
+  get(id) {
+    return this._map(this.selectStmt.get(id));
+  }
+
+  listActive(guildId) {
+    const rows = guildId ? this.selectActiveGuildStmt.all(guildId) : this.selectActiveStmt.all();
+    return rows.map((r) => this._map(r));
+  }
+
+  setMessageId(id, messageId) {
+    this.setMessageStmt.run(messageId, id);
+  }
+
+  end(id, winnerIds) {
+    this.endStmt.run(Date.now(), JSON.stringify(winnerIds || []), id);
+  }
+
+  cancel(id) {
+    this.cancelStmt.run(Date.now(), id);
+  }
+
+  addEntry(giveawayId, userId) {
+    this.addEntryStmt.run(giveawayId, userId, Date.now());
+  }
+
+  hasEntry(giveawayId, userId) {
+    return !!this.hasEntryStmt.get(giveawayId, userId);
+  }
+
+  getEntries(giveawayId) {
+    return this.getEntriesStmt.all(giveawayId).map((r) => r.user_id);
+  }
+}
+
 class InventoryRepository {
   constructor(db, users) {
     this.db = db;
@@ -2253,6 +2327,7 @@ const users = new UserRepository(sqlite, configs);
 const economy = new EconomyRepository(sqlite, users);
 const levels = new LevelRepository(sqlite, users);
 const boardMessageCounts = new BoardMessageCountRepository(sqlite);
+const giveaways = new GiveawayRepository(sqlite);
 const inventory = new InventoryRepository(sqlite, users);
 const achievements = new AchievementRepository(sqlite, users);
 const transactions = new TransactionRepository(sqlite, users);
@@ -4667,6 +4742,7 @@ module.exports = {
   economy,
   levels,
   boardMessageCounts,
+  giveaways,
   inventory,
   achievements,
   transactions,

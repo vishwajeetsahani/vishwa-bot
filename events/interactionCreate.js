@@ -160,6 +160,15 @@ module.exports = {
           await funService.handleLootboxDropClick(interaction);
           return;
         }
+        // v6.38: giveaway entries — "giveaway_enter_<giveawayId>".
+        // The service replies ephemerally itself (entry confirmed /
+        // "finish more quests"), so this prefix stays out of
+        // privatePrefixes — the framework must not force anything.
+        if (interaction.customId.startsWith('giveaway_enter_')) {
+          const giveawayService = require('../plugins/community/services/GiveawayService');
+          await giveawayService.handleEnter(interaction);
+          return;
+        }
       } catch (buttonErr) {
         console.error(`[InteractionCreate] Unhandled error in button handler for customId "${interaction.customId}":`, buttonErr);
         try {
