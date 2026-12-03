@@ -113,6 +113,18 @@ module.exports = {
       console.error('[Ready] Discord backup worker failed to start:', err.message);
     }
 
+    // Start Fun Worker (v6.31, jokes in #general 3x/day + a daily
+    // MLBB quiz in #quiz, Vyntrix Plays only). First joke 5 min
+    // after boot, first quiz 10 min after boot, then on interval.
+    try {
+      const funService = require('../plugins/community/services/FunService');
+      if (funService && typeof funService.start === 'function') {
+        funService.start(client);
+      }
+    } catch (err) {
+      console.error('[Ready] Fun worker failed to start:', err.message);
+    }
+
     // Start YouTube Auto-Notifier (v6.11) — polls the @vyntrixplays RSS
     // feed every 15 min and posts new videos to #youtube (fallback
     // #updates). First run seeds silently, so no old-video spam.

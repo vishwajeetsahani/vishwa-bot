@@ -145,6 +145,12 @@ module.exports = {
           await shopPanel.handleInteraction(interaction);
           return;
         }
+        // v6.31: MLBB quiz answers — "quiz_answer_<quizId>_<option>".
+        if (interaction.customId.startsWith('quiz_answer_')) {
+          const funService = require('../plugins/community/services/FunService');
+          await funService.handleQuizAnswer(interaction);
+          return;
+        }
       } catch (buttonErr) {
         console.error(`[InteractionCreate] Unhandled error in button handler for customId "${interaction.customId}":`, buttonErr);
         try {

@@ -18,7 +18,7 @@
 const { PermissionFlagsBits } = require('discord.js');
 const { configs } = require('../../../utils/database');
 const { bypassesAutomod } = require('../../../utils/permissions');
-const { normalizeChannelName } = require('../../../utils/channelLock');
+const { normalizeChannelName, findChannelByName } = require('../../../utils/channelLock');
 const { sendLog } = require('../../../utils/logger');
 const {
   containsDiscordInvite,
@@ -174,7 +174,64 @@ async function handleVerifyChannelMute(message) {
   } catch (err) {
     console.error('[VerifyMute] Failed to log:', err.message);
   }
+
+  // v6.32: fun "trapped" announcement in the trap channel (user,
+  // 3 Dec 2026 — "this player trap in [the] trap, need 10 minute to
+  // recover"). Only when the timeout actually landed — otherwise the
+  // player is not trapped and the message would be a lie.
+  if (timedOut) {
+    try {
+      await postTrapAnnouncement(message);
+    } catch (err) {
+      console.error('[VerifyMute] Failed to post trap announcement:', err.message);
+    }
+  }
 }
+
+// v6.32 — trap channel names the bot looks for, in order. The user
+// is making the channel himself and had not settled the name
+// ("king trap, something like that or void trap" / "white trap"), so
+// the bot accepts any of them — whichever channel exists wins.
+// Names are NORMALISED forms (normalizeChannelName turns spaces
+// into '-'), so "void trap", "void-trap" and a stylised
+// "🕳️┃𝖛𝖔𝖎𝖉 𝖙𝖗𝖆𝖕" all match "void-trap".
+const TRAP_CHANNEL_NAMES = ['void-trap', 'king-trap', 'white-trap', 'trap'];
+
+const TRAP_MESSAGES = [
+  (user) => `🕳️ ${user} fell into the Void Trap! They need 10 minutes to recover. Click ✅ Verify Me instead of chatting!`,
+  (user) => `😂 ${user} walked straight into the trap! 10 minutes in the void — they'll be back soon.`,
+  (user) => `⚠️ TRAP! ${user} chatted in #verify and got caught. 10 minutes to recover!`,
+  (user) => `🪤 ${user} is trapped! The void holds them for 10 minutes. Remember: #verify is for the ✅ Verify Me button only.`,
+  (user) => `💀 ${user} fell for the oldest trick in the server. 10 minutes in the trap!`,
+];
+
+/**
+ * Posts the fun "trapped" announcement in the trap channel when a
+ * member chats in #verify and gets the 10-minute timeout. The
+ * channel is opt-in: if the guild has no trap channel (none of the
+ * names above), nothing is posted and only a console line notes it
+ * — the mute itself is unaffected.
+ */
+async function postTrapAnnouncement(message) {
+  const guild = message.guild;
+  if (!guild) return;
+  let trapChannel = null;
+  for (const name of TRAP_CHANNEL_NAMES) {
+    trapChannel = findChannelByName(guild, name);
+    if (trapChannel) break;
+  }
+  if (!trapChannel) {
+    console.log('[VerifyMute] No trap channel found — trap announcement skipped.');
+    return;
+  }
+  const pick = TRAP_MESSAGES[Math.floor(Math.random() * TRAP_MESSAGES.length)];
+  await trapChannel.send(pick(message.author));
+  console.log(`[VerifyMute] Trap announcement posted in #${trapChannel.name} for ${message.author.tag}.`);
+}
+
+module.exports.postTrapAnnouncement = postTrapAnnouncement;
+module.exports.TRAP_CHANNEL_NAMES = TRAP_CHANNEL_NAMES;
+module.exports.TRAP_MESSAGES = TRAP_MESSAGES;
 
 /**
  * Deletes message, sends in-channel alert (visible 60s), issues warn

@@ -46,6 +46,140 @@ const { adoptPinnedBoard } = require('./panelAdopt');
 const VERIFY_BUTTON_ID = 'verify_member';
 const VERIFY_EMBED_TITLE = '✅ Server Verification';
 
+// v6.30 — the verify panel re-posts fresh at the bottom of #verify
+// after this many messages (user, 3 Dec 2026: "five or 10" — 5,
+// the same threshold as the economy boards).
+const VERIFY_PANEL_REPOST_THRESHOLD = 5;
+// The role the Verify button grants. The autorole self-heal below
+// restores the setting by this name when it is lost — the plain
+// "Member" role (a duplicate with no channel access) is NEVER
+// used as a fallback: granting it would let someone "verify"
+// into a server they still cannot see.
+const VERIFY_ROLE_NAME = 'Member 👥';
+
+/**
+ * v6.30 — build the panel payload (embed + Verify button) shared by
+ * ensureVerifyPanel (edit in place) and repostVerifyPanel (fresh post).
+ */
+function buildVerifyPanelMessage(guildName, maintenanceOn) {
+  const embed = new EmbedBuilder()
+    .setColor(0x5865F2)
+    .setTitle(VERIFY_EMBED_TITLE)
+    // v6.26: the panel render reads the stored maintenance setting,
+    // so a restart while maintenance is ON keeps the banner and a
+    // restart while OFF never adds it. Default is OFF (no setting).
+    .setDescription(buildVerifyPanelDescription(guildName, !!maintenanceOn))
+    .setFooter({ text: 'Vyntrix Plays MLBB • Verification • Vishwa Bot' })
+    .setTimestamp();
+
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(VERIFY_BUTTON_ID)
+      .setLabel('✅ Verify Me')
+      .setStyle(ButtonStyle.Success)
+  );
+
+  return { embeds: [embed], components: [row] };
+}
+
+/**
+ * v6.30 — autorole self-heal. The autorole setting kept coming back
+ * "Not set" after restarts (user re-ran /setup-autorole Dec 1 19:10,
+ * Dec 1 21:37, Dec 2 09:00, 10:03, 12:11 and Dec 3 14:47; /settings
+ * at Dec 3 13:30 still showed "Not set" after the v6.29 deploy) —
+ * and with no autorole the Verify button cannot grant anyone the
+ * Member role, so verification is dead until an admin notices.
+ * The exact line that wipes the value was not found in the code
+ * (the write path, the Discord backup chain and the boot restore
+ * all check out), so instead of chasing it further the bot repairs
+ * the setting itself on every boot: if the autorole is missing and
+ * a role named "Member 👥" exists, it is restored as the autorole
+ * and the repair is logged. Idempotent — a set autorole is never
+ * touched. Returns the role id, or null when nothing was restored.
+ */
+async function ensureAutoRole(client, guild) {
+  if (!guild) return null;
+  const db = getDb();
+  let config = null;
+  try { config = db.configs.get(guild.id); } catch (e) { config = null; }
+  if (config && config.autoRole) return config.autoRole;
+
+  let role = null;
+  try {
+    const roles = guild.roles && guild.roles.cache ? Array.from(guild.roles.cache.values()) : [];
+    const wanted = VERIFY_ROLE_NAME.normalize('NFKD');
+    role = roles.find((r) => r && typeof r.name === 'string' && r.name.normalize('NFKD').trim() === wanted)
+      || roles.find((r) => r && typeof r.name === 'string' && r.name.includes('👥') && r.name.toLowerCase().includes('member'));
+  } catch (e) { role = null; }
+  if (!role) {
+    console.warn(`[Verification] Auto-role is not set in "${guild.name}" and no "${VERIFY_ROLE_NAME}" role was found — verification cannot grant a role until an admin runs /setup-autorole.`);
+    return null;
+  }
+
+  const botMe = guild.members && guild.members.me;
+  if (botMe && botMe.roles && botMe.roles.highest && botMe.roles.highest.position <= role.position) {
+    console.warn(`[Verification] Auto-role restore skipped in "${guild.name}" — my highest role is not above "${role.name}".`);
+    return null;
+  }
+
+  try {
+    db.configs.update(guild.id, { autoRole: role.id });
+    console.log(`[Verification] Auto-role was missing in "${guild.name}" — restored to "${role.name}" (${role.id}).`);
+    return role.id;
+  } catch (e) {
+    console.error('[Verification] Failed to restore auto-role:', e.message);
+    return null;
+  }
+}
+
+/**
+ * v6.30 — re-post the verify panel fresh at the bottom of #verify.
+ * Post first, pin, then delete the old panel (same order as the
+ * economy board reposts) so the Verify button is never missing.
+ * Falls back to ensureVerifyPanel when there is no panel to replace.
+ * Returns the new message, or null on failure.
+ */
+async function repostVerifyPanel(client, guild) {
+  if (!client || !guild) return null;
+  const db = getDb();
+  let config = null;
+  try { config = db.configs.get(guild.id); } catch (e) { config = null; }
+
+  let channel = null;
+  try {
+    if (config && config.verifyChannel && guild.channels && guild.channels.cache) {
+      channel = guild.channels.cache.get(config.verifyChannel) || null;
+    }
+  } catch (e) { channel = null; }
+  if (!channel) channel = findChannelByName(guild, 'verify') || findChannelByName(guild, 'general');
+  if (!channel) {
+    console.warn(`[Verification] No #verify or #general channel found in "${guild.name}" — verify panel repost skipped.`);
+    return null;
+  }
+
+  const oldMessageId = config && config.verifyMessageId ? config.verifyMessageId : null;
+  if (!oldMessageId) return ensureVerifyPanel(client, guild);
+
+  const payload = buildVerifyPanelMessage(guild.name, !!(config && config.maintenanceMode));
+  let fresh = null;
+  try {
+    fresh = await channel.send(payload);
+    if (fresh && typeof fresh.pin === 'function') await fresh.pin().catch(() => null);
+  } catch (err) {
+    console.error(`[Verification] Failed to re-post verify panel in guild ${guild.id}:`, err.message);
+    return null;
+  }
+  try {
+    const old = await channel.messages.fetch(oldMessageId).catch(() => null);
+    if (old && old.id !== fresh.id) await old.delete().catch(() => null);
+  } catch (e) { /* deleting the old panel is best-effort */ }
+  try {
+    db.configs.update(guild.id, { verifyChannel: channel.id, verifyMessageId: fresh.id });
+  } catch (e) { /* persisting the panel ID is best-effort */ }
+  console.log(`[Verification] Verify panel re-posted fresh in #${channel.name} (${guild.name}).`);
+  return fresh;
+}
+
 /**
  * v6.26 — maintenance notice. Shown to new joiners while the server
  * is being improved (user is introducing the server in a video).
@@ -164,6 +298,9 @@ async function ensureGuildVerificationLevel(guild) {
  */
 async function ensureVerifyPanel(client, guild) {
   if (!client || !guild) return null;
+  // v6.30: repair a lost autorole first — without it the Verify
+  // button cannot grant anyone the Member role.
+  await ensureAutoRole(client, guild);
   const db = getDb();
   let channel = findChannelByName(guild, 'verify') || findChannelByName(guild, 'general');
   if (!channel) {
@@ -187,28 +324,13 @@ async function ensureVerifyPanel(client, guild) {
     }
   }
 
-  const embed = new EmbedBuilder()
-    .setColor(0x5865F2)
-    .setTitle(VERIFY_EMBED_TITLE)
-    // v6.26: the panel render reads the stored maintenance setting,
-    // so a restart while maintenance is ON keeps the banner and a
-    // restart while OFF never adds it. Default is OFF (no setting).
-    .setDescription(buildVerifyPanelDescription(guild.name, !!(config && config.maintenanceMode)))
-    .setFooter({ text: 'Vyntrix Plays MLBB • Verification • Vishwa Bot' })
-    .setTimestamp();
-
-  const row = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId(VERIFY_BUTTON_ID)
-      .setLabel('✅ Verify Me')
-      .setStyle(ButtonStyle.Success)
-  );
+  const payload = buildVerifyPanelMessage(guild.name, !!(config && config.maintenanceMode));
 
   try {
     if (message) {
-      await message.edit({ embeds: [embed], components: [row] });
+      await message.edit(payload);
     } else {
-      message = await channel.send({ embeds: [embed], components: [row] });
+      message = await channel.send(payload);
       if (message && typeof message.pin === 'function') {
         await message.pin().catch(() => null);
       }
@@ -316,9 +438,14 @@ async function handleVerifyButton(interaction, client) {
 module.exports = {
   VERIFY_BUTTON_ID,
   VERIFY_EMBED_TITLE,
+  VERIFY_PANEL_REPOST_THRESHOLD,
+  VERIFY_ROLE_NAME,
   MAINTENANCE_NOTICE,
   buildVerifyPanelDescription,
+  buildVerifyPanelMessage,
   ensureVerifyPanel,
+  ensureAutoRole,
+  repostVerifyPanel,
   handleVerifyButton,
   ensureGuildVerificationLevel,
   isAlreadyVerified,

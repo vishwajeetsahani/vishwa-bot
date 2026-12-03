@@ -256,6 +256,13 @@ router.post('/roles/auto-role', authenticateToken, (req, res) => {
     if (!guildId) return;
     const db = getDb();
     const { roleId } = req.body || {};
+    // v6.30: a missing/empty roleId must never wipe the autorole.
+    // Only an EXPLICIT null clears it (the dashboard sends null
+    // when "No auto-role" is picked and saved on purpose). A request
+    // with no roleId field at all is a client bug, not a clear.
+    if (roleId === undefined || roleId === '') {
+      return res.status(400).json({ success: false, error: 'roleId is required (send null to clear the auto-role).' });
+    }
     const config = db.configs.update(guildId, { autoRole: roleId || null });
     return res.json({ success: true, autoRole: config.autoRole || null });
   } catch (err) {
