@@ -178,6 +178,7 @@ First: click ✅ Verify in <#1577318996716290179> to unlock the server, then pic
         daily_reminder_enabled BOOLEAN DEFAULT 1,
         daily_reminder_interval_minutes INTEGER DEFAULT 120,
         daily_reminder_message_id TEXT DEFAULT NULL,
+        quest_nudge_message_id TEXT DEFAULT NULL,
         board_repost_last_at INTEGER DEFAULT NULL,
         admin_log_channel_id TEXT DEFAULT NULL,
         verify_channel_id TEXT DEFAULT NULL,
@@ -1174,6 +1175,14 @@ First: click ✅ Verify in <#1577318996716290179> to unlock the server, then pic
     // v6.26: last daily-reminder message ID, so the next reminder can
     // delete the previous one first (at most one reminder visible).
     try { this.db.exec('ALTER TABLE guild_configs ADD COLUMN daily_reminder_message_id TEXT DEFAULT NULL'); } catch (e) {}
+    // v6.29: last quest-nudge message ID, same delete-previous pattern
+    // as the daily reminder (the nudge was piling up every 2h in #quest).
+    try { this.db.exec('ALTER TABLE guild_configs ADD COLUMN quest_nudge_message_id TEXT DEFAULT NULL'); } catch (e) {}
+    // v6.29: persistent board-message counts (BoardRepostService). The
+    // v6.24 counter was in-memory, so every restart/deploy reset it to
+    // 0 — with ~1 counted message per 2h it almost never reached 5
+    // and the board never reposted. Counts now survive restarts.
+    try { this.db.exec(`CREATE TABLE IF NOT EXISTS board_message_counts (guild_id TEXT NOT NULL, channel_id TEXT NOT NULL, count INTEGER DEFAULT 0, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (guild_id, channel_id))`); } catch (e) {}
     // v6.19: board-repost last-run timestamp (BoardRepostService).
     // Epoch ms of the last sweep that reposted at least one board.
     try { this.db.exec('ALTER TABLE guild_configs ADD COLUMN board_repost_last_at INTEGER DEFAULT NULL'); } catch (e) {}
@@ -1400,6 +1409,7 @@ class GuildConfigRepository {
     this.updateDailyReminderEnabled = db.prepare('UPDATE guild_configs SET daily_reminder_enabled = ? WHERE guild_id = ?');
     this.updateDailyReminderInterval = db.prepare('UPDATE guild_configs SET daily_reminder_interval_minutes = ? WHERE guild_id = ?');
     this.updateDailyReminderMessage = db.prepare('UPDATE guild_configs SET daily_reminder_message_id = ? WHERE guild_id = ?');
+    this.updateQuestNudgeMessage = db.prepare('UPDATE guild_configs SET quest_nudge_message_id = ? WHERE guild_id = ?');
     this.updateBoardRepostLastAt = db.prepare('UPDATE guild_configs SET board_repost_last_at = ? WHERE guild_id = ?');
     this.updateAdminLogChannel = db.prepare('UPDATE guild_configs SET admin_log_channel_id = ? WHERE guild_id = ?');
     this.updateVerifyChannel = db.prepare('UPDATE guild_configs SET verify_channel_id = ? WHERE guild_id = ?');
@@ -1469,6 +1479,7 @@ class GuildConfigRepository {
       if (updates.dailyReminderEnabled !== undefined) totalChanges += (this.updateDailyReminderEnabled.run(updates.dailyReminderEnabled ? 1 : 0, guildId)?.changes || 0);
       if (updates.dailyReminderIntervalMinutes !== undefined) totalChanges += (this.updateDailyReminderInterval.run(Math.max(30, Math.min(1440, parseInt(updates.dailyReminderIntervalMinutes) || 120)), guildId)?.changes || 0);
       if (updates.dailyReminderMessageId !== undefined) totalChanges += (this.updateDailyReminderMessage.run(updates.dailyReminderMessageId, guildId)?.changes || 0);
+      if (updates.questNudgeMessageId !== undefined) totalChanges += (this.updateQuestNudgeMessage.run(updates.questNudgeMessageId, guildId)?.changes || 0);
       if (updates.boardRepostLastAt !== undefined) totalChanges += (this.updateBoardRepostLastAt.run(updates.boardRepostLastAt, guildId)?.changes || 0);
       if (updates.adminLogChannel !== undefined) totalChanges += (this.updateAdminLogChannel.run(updates.adminLogChannel, guildId)?.changes || 0);
       if (updates.verifyChannel !== undefined) totalChanges += (this.updateVerifyChannel.run(updates.verifyChannel, guildId)?.changes || 0);
@@ -1548,6 +1559,7 @@ class GuildConfigRepository {
       dailyReminderEnabled: row.daily_reminder_enabled === undefined ? true : !!row.daily_reminder_enabled,
       dailyReminderIntervalMinutes: row.daily_reminder_interval_minutes ?? 120,
       dailyReminderMessageId: row.daily_reminder_message_id ?? null,
+      questNudgeMessageId: row.quest_nudge_message_id ?? null,
       boardRepostLastAt: row.board_repost_last_at ?? null,
       adminLogChannel: row.admin_log_channel_id,
       verifyChannel: row.verify_channel_id,
@@ -1988,6 +2000,42 @@ class LevelRepository {
   }
 }
 
+/**
+ * BoardMessageCountRepository (v6.29).
+ * Persistent per-channel counts of bot activity messages since the
+ * current board was posted (BoardRepostService). The v6.24 counter
+ * lived in a Map, so every restart/deploy reset every channel to 0 —
+ * with ~1 counted message per 2h in a quiet server it almost never
+ * reached the threshold of 5 and the board never reposted, even
+ * after 10+ messages (verified live 3 Dec 2026 in #quest). Counts
+ * now survive restarts; the row is deleted when the board reposts.
+ */
+class BoardMessageCountRepository {
+  constructor(db) {
+    this.db = db;
+    this.selectStmt = db.prepare('SELECT count FROM board_message_counts WHERE guild_id = ? AND channel_id = ?');
+    this.upsertStmt = db.prepare(`
+      INSERT INTO board_message_counts (guild_id, channel_id, count)
+      VALUES (?, ?, ?)
+      ON CONFLICT(guild_id, channel_id) DO UPDATE SET count = excluded.count, updated_at = CURRENT_TIMESTAMP
+    `);
+    this.deleteStmt = db.prepare('DELETE FROM board_message_counts WHERE guild_id = ? AND channel_id = ?');
+  }
+
+  get(guildId, channelId) {
+    const row = this.selectStmt.get(guildId, channelId);
+    return row ? (row.count || 0) : 0;
+  }
+
+  set(guildId, channelId, count) {
+    this.upsertStmt.run(guildId, channelId, count);
+  }
+
+  reset(guildId, channelId) {
+    this.deleteStmt.run(guildId, channelId);
+  }
+}
+
 class InventoryRepository {
   constructor(db, users) {
     this.db = db;
@@ -2204,6 +2252,7 @@ const cards = new GuildCardRepository(sqlite, configs);
 const users = new UserRepository(sqlite, configs);
 const economy = new EconomyRepository(sqlite, users);
 const levels = new LevelRepository(sqlite, users);
+const boardMessageCounts = new BoardMessageCountRepository(sqlite);
 const inventory = new InventoryRepository(sqlite, users);
 const achievements = new AchievementRepository(sqlite, users);
 const transactions = new TransactionRepository(sqlite, users);
@@ -4617,6 +4666,7 @@ module.exports = {
   users,
   economy,
   levels,
+  boardMessageCounts,
   inventory,
   achievements,
   transactions,

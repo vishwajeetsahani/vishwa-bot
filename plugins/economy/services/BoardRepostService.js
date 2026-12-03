@@ -31,6 +31,17 @@
  *     system notices. The counter can no longer feed on the bot's
  *     own timer traffic.
  *
+ * v6.29 (3 Dec 2026): the counter is now PERSISTENT (table
+ * board_message_counts). The v6.24 counter lived in a Map, so every
+ * restart/deploy reset every channel to 0 — with ~1 counted message
+ * per 2h in a quiet server it almost never reached 5, so the board
+ * never reposted even after 10+ messages (verified live 3 Dec 2026
+ * in #quest: 9 nudges + 1 reset announcement, no repost, no pin).
+ * Counts now survive restarts; the row is deleted when the board
+ * reposts. The counter also logs each counted message (N/5) so a
+ * future non-repost is diagnosable from the console instead of
+ * silent.
+ *
  * Post-first ordering is deliberate: if the send fails, the old
  * board stays in place and the counter simply retries on the next
  * 5 activity messages; deleting first would risk leaving the
@@ -56,24 +67,49 @@ const BOARD_REPOST_MESSAGE_THRESHOLD = 5;
 
 class BoardRepostService {
   constructor() {
-    // v6.24: per-channel count of bot messages since the current board
-    // was posted. Key: `${guildId}:${channelId}`. In-memory on purpose:
-    // a restart (or a DB wipe) starts every counter at 0, which is
-    // always safe — the board just waits for 5 fresh messages.
+    // v6.29: the per-channel count is PERSISTENT (board_message_counts
+    // table) — the v6.24 in-memory Map reset to 0 on every restart, so
+    // the threshold of 5 was almost never reached in a quiet server.
+    // The Map below is only a fallback when the DB repo is unavailable
+    // (e.g. an older DB without the table) — the DB is the source of
+    // truth whenever it answers.
     this._boardMessageCounts = new Map();
     // v6.24: channels with a count-triggered repost currently running.
     // Same key format. Stops concurrent 5th messages double-reposting.
     this._repostingChannels = new Set();
   }
 
-  /** v6.24: messages counted for a channel since its current board. */
+  /** v6.29: messages counted for a channel since its current board (DB-backed). */
   getMessageCount(guildId, channelId) {
+    try {
+      const db = this.getDb();
+      if (db && db.boardMessageCounts && typeof db.boardMessageCounts.get === 'function') {
+        return db.boardMessageCounts.get(guildId, channelId) || 0;
+      }
+    } catch (e) { /* fall through to the in-memory Map */ }
     return this._boardMessageCounts.get(`${guildId}:${channelId}`) || 0;
+  }
+
+  /** v6.29: persist a channel's count (DB first, Map as fallback). */
+  setMessageCount(guildId, channelId, count) {
+    this._boardMessageCounts.set(`${guildId}:${channelId}`, count);
+    try {
+      const db = this.getDb();
+      if (db && db.boardMessageCounts && typeof db.boardMessageCounts.set === 'function') {
+        db.boardMessageCounts.set(guildId, channelId, count);
+      }
+    } catch (e) { /* Map above already holds the count */ }
   }
 
   /** v6.24: reset a channel's counter (fresh board just posted). */
   resetMessageCount(guildId, channelId) {
     this._boardMessageCounts.delete(`${guildId}:${channelId}`);
+    try {
+      const db = this.getDb();
+      if (db && db.boardMessageCounts && typeof db.boardMessageCounts.reset === 'function') {
+        db.boardMessageCounts.reset(guildId, channelId);
+      }
+    } catch (e) { /* Map above already cleared */ }
   }
   getDb() {
     return container.has('db') ? container.resolve('db') : database;
@@ -306,13 +342,17 @@ class BoardRepostService {
       // (no await between them), so concurrent messages cannot
       // double-trigger: the first one to hit the threshold resets the
       // counter and claims the repost before any other resumes.
+      // v6.29: the count is persisted (DB) so a restart no longer
+      // strands it, and every counted message is logged (N/5) so a
+      // future non-repost is visible in the console instead of silent.
       const key = `${guild.id}:${channel.id}`;
-      const count = (this._boardMessageCounts.get(key) || 0) + 1;
+      const count = this.getMessageCount(guild.id, channel.id) + 1;
+      console.log(`[BoardRepost] Counted ${count}/${BOARD_REPOST_MESSAGE_THRESHOLD} in #${channel.name} (guild ${guild.id}).`);
       if (count < BOARD_REPOST_MESSAGE_THRESHOLD) {
-        this._boardMessageCounts.set(key, count);
+        this.setMessageCount(guild.id, channel.id, count);
         return;
       }
-      this._boardMessageCounts.set(key, 0);
+      this.resetMessageCount(guild.id, channel.id);
       if (this._repostingChannels.has(key)) return;
       this._repostingChannels.add(key);
       try {

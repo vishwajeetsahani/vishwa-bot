@@ -19,15 +19,13 @@
  * burst of reminders, and a history-fetch failure skips the tick
  * (a reminder is never urgent enough to post blind).
  *
- * v6.28 — finish the cleanup: v6.26's fallback scan only looked at the
- * last 10 messages and only ran when no ID was stored, so the 6:56 PM
- * run on 2 Dec 2026 deleted the 4 most recent old reminders but left 4
- * older ones (01:03, 03:33, 05:47, 08:17) stranded — and with the new
- * reminder's ID now stored, the scan would never run again. Now the
- * sweep runs on EVERY reminder run (after the stored-ID delete) and
- * looks back 50 messages, so strays from earlier in the day are caught
- * too. Only the bot's own reminder messages are ever deleted — never
- * the Economy Board, never a user message. Schedule and text unchanged.
+ * v6.29 — same delete-previous treatment for the QUEST NUDGE: it
+ * was posting a fresh identical nudge every 2h with no cleanup, so
+ * #quest piled up 9 identical nudges in 18h (3 Dec 2026) while the
+ * same member's quest sat unclaimed. The nudge now deletes the
+ * previous one first (stored ID + 50-message sweep), so at most one
+ * nudge is ever visible — same as the daily reminder. Schedule and
+ * text unchanged.
  * -----------------------------------------------------------------------
  */
 
@@ -150,13 +148,17 @@ class ReminderService {
 
   /**
    * v6.26 + v6.28: delete the previous daily reminder so at most one is
-   * ever visible. Two steps, in order, on EVERY run:
-   *   1. Stored ID (guild_configs.daily_reminder_message_id): fetch
+   * ever visible. v6.29: generalised — the same delete-previous is now
+   * used for the quest nudge too (pass QUEST_NUDGE_MARKER), which was
+   * piling up a fresh identical nudge every 2h in #quest. Two steps,
+   * in order, on EVERY run:
+   *   1. Stored ID (guild_configs.daily_reminder_message_id for the
+   *      daily reminder, quest_nudge_message_id for the nudge): fetch
    *      that one message and delete it. A missing message (already
    *      deleted) or a permission error is ignored — the run goes on.
    *   2. Sweep (v6.28): scan the last STALE_SWEEP_LIMIT messages and
    *      delete any OTHER of the bot's own messages matching the
-   *      reminder text. v6.26 only scanned 10 messages and only when
+   *      marker text. v6.26 only scanned 10 messages and only when
    *      no ID was stored, which stranded older reminders (verified
    *      live 2 Dec 2026: the 6:56 PM run deleted the 4 recent ones
    *      but left 4 from earlier in the day). The sweep now runs every
@@ -165,13 +167,14 @@ class ReminderService {
    *      here; one already deleted is gone from history, so it is
    *      never double-counted.
    * Never deletes anything else: user messages are skipped (author
-   * check) and the Economy Board has no matching content, so it is
-   * never a candidate. Returns how many messages were deleted.
+   * check) and the boards have no matching content, so they are
+   * never candidates. Returns how many messages were deleted.
    * @param {import('discord.js').TextChannel} channel
    * @param {string|null} storedId
+   * @param {string} marker — message text to match (default: daily reminder)
    * @returns {Promise<number>}
    */
-  async deletePreviousReminder(channel, storedId) {
+  async deletePreviousReminder(channel, storedId, marker = DAILY_REMINDER_MARKER) {
     if (!channel || !channel.messages || typeof channel.messages.fetch !== 'function') return 0;
     const client = this.getClient();
     const botId = client && client.user ? client.user.id : null;
@@ -189,14 +192,14 @@ class ReminderService {
     }
 
     // 2. Sweep (v6.28): every run, look back 50 messages for any other
-    // of the bot's own reminder messages and delete them.
+    // of the bot's own messages matching the marker and delete them.
     try {
       const fetched = await channel.messages.fetch({ limit: STALE_SWEEP_LIMIT });
       const values = fetched && typeof fetched.values === 'function' ? [...fetched.values()] : (Array.isArray(fetched) ? fetched : []);
       for (const msg of values) {
         if (!msg) continue;
         if (botId && msg.author && msg.author.id !== botId) continue;
-        if (typeof msg.content !== 'string' || !msg.content.includes(DAILY_REMINDER_MARKER)) continue;
+        if (typeof msg.content !== 'string' || !msg.content.includes(marker)) continue;
         try {
           await msg.delete();
           deleted += 1;
@@ -269,9 +272,18 @@ class ReminderService {
               if (lastTs === null) {
                 console.log(`[Reminder] #quest history unreadable in guild ${guildId} — skipping this tick.`);
               } else if (lastTs === -1 || now - lastTs >= intervalMs) {
+                // v6.29: delete the previous nudge FIRST (stored ID,
+                // then a 50-message sweep for strays) so at most one
+                // nudge is ever visible, then post and store the new ID.
+                const storedNudgeId = config ? config.questNudgeMessageId : null;
+                const cleaned = await this.deletePreviousReminder(questChannel, storedNudgeId, QUEST_NUDGE_MARKER);
+                if (cleaned > 0) console.log(`[Reminder] Deleted ${cleaned} previous quest nudge(s) in guild ${guildId}.`);
                 const n = unclaimedMembers.length;
                 const text = `🎁 ${n} member${n === 1 ? '' : 's'} ${n === 1 ? 'has' : 'have'} unclaimed quest rewards — check the Quest Board and hit Claim!`;
-                await questChannel.send({ content: text });
+                const sent = await questChannel.send({ content: text });
+                try {
+                  if (sent && sent.id) db.configs.update(guildId, { questNudgeMessageId: sent.id });
+                } catch (e) { /* storing the ID is best-effort; next run self-heals via the scan */ }
                 console.log(`[Reminder] Posted quest nudge in guild ${guildId} (${n} member(s) with unclaimed rewards).`);
               }
             }
