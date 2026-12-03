@@ -214,7 +214,9 @@ class EconomyPanel {
     if (!channel) return null;
     const newMsg = await channel.messages.fetch(newId).catch(() => null);
     if (!newMsg) return null;
-    try { await newMsg.pin().catch(() => null); } catch (e) { /* pin is best effort */ }
+    // v6.39: no pinning. The user asked the bot to stop pinning
+    // messages (3 Dec 2026) — the board is found by its stored
+    // message ID, not by the pin, so the pin was only clutter.
 
     try {
       const { deleteDuplicateBoards } = require('../../../utils/panelAdopt');

@@ -303,7 +303,8 @@ class QuestPanel {
     if (!channel) return null;
     const newMsg = await channel.messages.fetch(newId).catch(() => null);
     if (!newMsg) return null;
-    try { await newMsg.pin().catch(() => null); } catch (e) { /* pin is best effort */ }
+    // v6.39: no pinning (see EconomyPanel — the user asked the bot to
+    // stop pinning messages, 3 Dec 2026).
 
     try {
       const { deleteDuplicateBoards } = require('../../../utils/panelAdopt');

@@ -237,7 +237,7 @@ class LeaderboardService {
       return null;
     }
     db.persistentPanels.set(guildId, PANEL_TYPE, channel.id, newMsg.id, '🟢 Active');
-    try { await newMsg.pin().catch(() => null); } catch (e) { /* pin is best effort */ }
+    // v6.39: no pinning (see EconomyPanel).
 
     try {
       const { deleteDuplicateBoards } = require('../../../utils/panelAdopt');

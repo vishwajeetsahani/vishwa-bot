@@ -179,16 +179,14 @@ class ShopPanel {
 
     try {
       const deletePrev = shopSettings.deletePreviousBoard;
-      const pinLatest = shopSettings.pinLatestBoard;
+      // v6.39: no pinning. The pinLatestBoard setting is no longer
+      // read — the user asked the bot to stop pinning messages
+      // (3 Dec 2026). The board is found by its stored message ID.
 
       if (message && !deletePrev && !forceNew) {
         // Edit existing message
         await message.edit({ embeds: [embed], components: [row] });
         db.persistentPanels.set(guildId, 'shop', channelId, message.id, '🟢 Active');
-
-        if (pinLatest && !message.pinned) {
-          await message.pin().catch(() => null);
-        }
       } else {
         // Delete previous if exists and setting is enabled
         if (message && deletePrev) {
@@ -198,10 +196,6 @@ class ShopPanel {
         // Send a brand new message
         const newMsg = await channel.send({ embeds: [embed], components: [row] });
         db.persistentPanels.set(guildId, 'shop', channelId, newMsg.id, '🟢 Active');
-
-        if (pinLatest) {
-          await newMsg.pin().catch(() => null);
-        }
       }
     } catch (err) {
       console.error('[ShopPanel] Error sending/editing shop panel message:', err);
@@ -244,7 +238,7 @@ class ShopPanel {
     if (!channel) return null;
     const newMsg = await channel.messages.fetch(newId).catch(() => null);
     if (!newMsg) return null;
-    try { await newMsg.pin().catch(() => null); } catch (e) { /* pin is best effort */ }
+    // v6.39: no pinning (see EconomyPanel).
 
     try {
       const { deleteDuplicateBoards } = require('../../../utils/panelAdopt');

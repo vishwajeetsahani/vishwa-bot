@@ -437,9 +437,9 @@ async function ensureGroupPanel(client, guild, channel, db, groupDef) {
       await message.edit({ embeds: [embed] });
     } else {
       message = await channel.send({ embeds: [embed] });
-      if (message && typeof message.pin === 'function') {
-        await message.pin().catch(() => null);
-      }
+      // v6.39: no pinning. The user asked the bot to stop pinning
+      // messages (3 Dec 2026) — the panel is found by its stored
+      // message ID, not by the pin.
     }
     try {
       db.configs.update(guild.id, { rolePickChannel: channel.id, [groupDef.configField]: message.id });

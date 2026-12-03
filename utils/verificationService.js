@@ -164,7 +164,9 @@ async function repostVerifyPanel(client, guild) {
   let fresh = null;
   try {
     fresh = await channel.send(payload);
-    if (fresh && typeof fresh.pin === 'function') await fresh.pin().catch(() => null);
+    // v6.39: no pinning. The user asked the bot to stop pinning
+    // messages (3 Dec 2026) — the panel is found by its stored
+    // message ID, not by the pin.
   } catch (err) {
     console.error(`[Verification] Failed to re-post verify panel in guild ${guild.id}:`, err.message);
     return null;
@@ -331,9 +333,7 @@ async function ensureVerifyPanel(client, guild) {
       await message.edit(payload);
     } else {
       message = await channel.send(payload);
-      if (message && typeof message.pin === 'function') {
-        await message.pin().catch(() => null);
-      }
+      // v6.39: no pinning (see repostVerifyPanel above).
     }
     try {
       db.configs.update(guild.id, { verifyChannel: channel.id, verifyMessageId: message.id });
