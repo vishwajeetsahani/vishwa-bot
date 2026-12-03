@@ -151,6 +151,15 @@ module.exports = {
           await funService.handleQuizAnswer(interaction);
           return;
         }
+        // v6.34: lootbox drop claims — "fun_lootbox_<dropId>". The
+        // prefix is "fun_lootbox_" on purpose: "lootbox_" is a private
+        // prefix (see above) and would force every reply ephemeral —
+        // the winner announcement must be public.
+        if (interaction.customId.startsWith('fun_lootbox_')) {
+          const funService = require('../plugins/community/services/FunService');
+          await funService.handleLootboxDropClick(interaction);
+          return;
+        }
       } catch (buttonErr) {
         console.error(`[InteractionCreate] Unhandled error in button handler for customId "${interaction.customId}":`, buttonErr);
         try {

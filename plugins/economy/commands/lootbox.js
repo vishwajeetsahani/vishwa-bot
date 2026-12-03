@@ -144,3 +144,8 @@ module.exports = {
     }
   }
 };
+
+// v6.34: shared with FunService — lootbox drops in #general roll the
+// exact same reward table as /lootbox (one source of truth, EV ~165).
+module.exports.rollReward = rollReward;
+module.exports.REWARD_TIERS = REWARD_TIERS;
