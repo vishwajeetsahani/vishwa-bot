@@ -113,9 +113,9 @@ module.exports = {
       console.error('[Ready] Discord backup worker failed to start:', err.message);
     }
 
-    // Start Fun Worker (v6.31, jokes in #general 3x/day + a daily
-    // MLBB quiz in #quiz, Vyntrix Plays only). First joke 5 min
-    // after boot, first quiz 10 min after boot, then on interval.
+    // Start Fun Worker (v6.31 jokes + quiz; v6.40: no scheduled jokes
+    // any more — quiz every 20–30 min in #quiz + lootbox drops in
+    // #general, Vyntrix Plays only). First quiz 20–30 min after boot.
     try {
       const funService = require('../plugins/community/services/FunService');
       if (funService && typeof funService.start === 'function') {

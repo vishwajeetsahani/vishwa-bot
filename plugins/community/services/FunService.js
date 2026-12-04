@@ -1,6 +1,23 @@
 /**
  * FunService.js
  * -----------------------------------------------------------------------
+ * v6.40 (4 Dec 2026): three changes, all from the user this morning.
+ * (1) The scheduled automatic jokes in #general are GONE — the bot
+ * no longer posts jokes on its own. postJoke, the 100-joke bank, the
+ * joke reply-back lines and the joke scheduler job are all removed
+ * (the bank lives in git history at v6.38 and earlier if he ever
+ * wants it back). What stays: the emoji reactions to #general chat
+ * (~1 in 4) and the lootbox drops — he only asked for the jokes to
+ * stop. Jokes now come from the AI instead, on demand: ask the bot
+ * for a joke (mention or reply) and AiChatService has Gemini write
+ * a fresh one each time (see AiChatService.js, JOKE_SYSTEM_PROMPT).
+ * (2) Quiz pace slows down: a quiz every 20–30 min (was every
+ * 10 min). The interval is random in that range, like the lootbox
+ * drops, and the quiz re-schedules itself after each post — one
+ * timer only, so the v6.36 double-post cannot come back (no
+ * scheduler job + no first-run timer to coincide). The daily paid
+ * win cap (5) stays.
+ *
  * v6.36 (3 Dec 2026): the quiz double-post. The user reported the
  * quiz "not ongoing" — the check (5:50–5:53 PM) found no quiz
  * between the 5:33 PM restart and 5:51 PM, then TWO quizzes at once
@@ -48,16 +65,14 @@
  * feel empty. And a quiz type things like it send the quiz and who
  * said it. Get some reward.").
  *
- * Jokes: an MLBB joke posted in #general every 10 min (v6.33 —
- * was 3 times a day), from a 100-joke bank that shuffles and cycles
- * without an immediate repeat (~17h before a joke repeats). Plus
- * the bot reacts to user chat in #general with a fun emoji about
- * 1 time in 4 — enough to feel alive, not enough to spam — and
- * replies back when someone replies to one of its jokes.
+ * v6.40: the scheduled jokes are gone (see the v6.40 note at the
+ * top). The bot still reacts to user chat in #general with a fun
+ * emoji about 1 time in 4 — enough to feel alive, not enough to
+ * spam. Jokes are now on demand only, from the AI (AiChatService).
  *
- * Quiz: a quiz every 10 min (v6.33 — was one a day), first one
- * 10 min after boot, in #quiz — a channel the bot creates on boot
- * if it is missing (stylised "❓┃𝖖𝖚𝖎𝖟", in the COMMUNITY
+ * Quiz: a quiz every 20–30 min (v6.40 — was every 10 min), first
+ * one 20–30 min after boot, in #quiz — a channel the bot creates
+ * on boot if it is missing (stylised "❓┃𝖖𝖚𝖎𝖟", in the COMMUNITY
  * category, permissions synced with it so only verified members see
  * it). A question with 4 buttons; the FIRST correct answer wins
  * 100 coins + 50 XP (delivered through QuestService.deliverQuestRewards
@@ -86,13 +101,19 @@ const container = require('../../../utils/container');
 const { findChannelByName, normalizeChannelName } = require('../../../utils/channelLock');
 
 const FUN_GUILD_ID = '1529107655573110844'; // Vyntrix Plays MLBB — the user's server
-const JOKE_INTERVAL_MS = 10 * 60 * 1000; // v6.33: a joke every 10 min (was 8h)
-const QUIZ_INTERVAL_MS = 10 * 60 * 1000; // v6.33: a quiz every 10 min (was 24h)
-const JOKE_FIRST_RUN_MS = 5 * 60 * 1000; // first joke 5 min after boot
-// v6.36: QUIZ_FIRST_RUN_MS was removed — the first-run quiz timer
-// (10 min) coincided with the scheduler's first quiz (10 min) and
-// posted two quizzes at once. The scheduler alone posts the first
-// quiz 10 min after boot.
+// v6.40: the quiz now comes every 20–30 min (was a fixed 10 min).
+// The delay is rolled fresh for each quiz, like the lootbox drops
+// below — a fixed setInterval cannot do a random gap, so the quiz
+// re-schedules itself after every post (see _scheduleNextQuiz).
+const QUIZ_MIN_INTERVAL_MS = 20 * 60 * 1000; // 20 min
+const QUIZ_MAX_INTERVAL_MS = 30 * 60 * 1000; // 30 min
+// v6.40: JOKE_INTERVAL_MS and JOKE_FIRST_RUN_MS are gone with the
+// scheduled jokes. v6.36: QUIZ_FIRST_RUN_MS was removed — the
+// first-run quiz timer (10 min) coincided with the scheduler's
+// first quiz (10 min) and posted two quizzes at once. The scheduler
+// alone posted the first quiz 10 min after boot. v6.40 removes the
+// scheduler quiz job too — _scheduleNextQuiz is the only timer now,
+// so no two timers can ever coincide again.
 const QUIZ_COINS = 100;
 const QUIZ_XP = 50;
 // v6.33: with a quiz every 10 min one player could win 144 quizzes a
@@ -111,125 +132,9 @@ const QUIZ_CHANNEL_DISPLAY = '❓┃𝖖𝖚𝖎𝖟';
 const REACT_CHANCE = 0.25;
 const REACT_EMOJIS = ['😂', '🔥', '💀', '😮', '👀', '🎮', '👏', '😆'];
 
-// ---------------------------------------------------------------------
-// Joke bank — 30 original MLBB jokes, all English.
-// ---------------------------------------------------------------------
-const JOKES = [
-  "Why did the Marksman cross the map? To get to the other side... and get ganked by the Assassin hiding in the bush.",
-  "My team said 'we need a tank'. So I picked Layla and stood in front. Technically I tanked... for 0.5 seconds.",
-  "I don't always feed, but when I do, it's in ranked.",
-  "Why is the Lord always angry? Because someone keeps stealing his buffs and calling it 'strategy'.",
-  "My jungler said 'trust me'. He then stole my buff and died to the Turtle.",
-  "What do you call a Franco who never misses a hook? A myth. A legend. A lie.",
-  "I asked my team for help in my lane. They sent 'lol' and a sticker.",
-  "Why did the Mage buy boots first? Because running away is also a strategy.",
-  "My KDA is like my Wi-Fi — mostly down.",
-  "The enemy team has 5 players. My team has 4 players and a guy testing a new hero in ranked.",
-  "Why do Assassins love bushes? Because that's where the Marksmen keep their confidence.",
-  "I pressed Retribution on the Lord. The enemy jungler pressed it better.",
-  "What did the Turtle say to the Lord? 'You take the top lane, I'll take the... actually, they're coming for me again.'",
-  "My grandma plays better than our mid laner. She doesn't even have a phone.",
-  "Why is it called 'Mobile Legends' and not 'Mobile Blame Game'? Because that name was already taken by my ranked matches.",
-  "I went 0-10 and my team still blamed the jungler. Teamwork.",
-  "The best CC in the game is a teammate who goes AFK at the Lord pit.",
-  "Why did the Support buy a mask? To hide the shame of carrying the whole team.",
-  "I have a 100% win rate... in matches I don't play.",
-  "What do you call a team that actually groups up for the Lord? A miracle.",
-  "My hero has a dash, a blink, and a speed boost. I still died to a Franco hook. From across the map. Through a wall.",
-  "Why do Tanks have trust issues? Because their team always runs away when the fight starts.",
-  "The enemy Marksman is fed. Our Marksman is... also fed. Fed to the enemy.",
-  "I don't need a squad. I need a miracle and better ping.",
-  "What did one minion say to the other? 'We die so the heroes can look good.'",
-  "Why did the player buy a phone cooler? His rank wasn't the only thing overheating.",
-  "My draft pick was perfect. Then someone picked a fifth Marksman.",
-  "The Lord doesn't care about your KDA. The Lord cares about who hits Retribution last.",
-  "Why is the bush the scariest place in MLBB? Because that's where your 0-8 teammate is hiding... and the enemy Assassin.",
-  "I finally reached Mythic. Then I woke up.",
-  "Why did the Jungler bring a ladder to the match? He heard the Lord was on another level.",
-  "My team has a strategy. It's called 'everyone go mid and hope for the best'.",
-  "I bought a skin for my main. Now I play worse, but I look fantastic doing it.",
-  "Why do Supports never get the credit? Because the Marksman takes the kills and the glory.",
-  "The enemy team surrendered. My team still blamed the Jungler.",
-  "I pressed 'Attack the Lord' and my team pressed 'Attack the Turtle'. We lost both.",
-  "What do you call a player who only plays one hero? A main. What do you call a player who only plays one hero badly? Also a main.",
-  "My ping is 200ms. My decisions are 2000ms. My team is 0ms patient.",
-  "Why did the Mage cross the river? To gank the Marksman who thought he was safe.",
-  "I have a great KDA. It's 0-0-0. I never leave the base. It's called strategy.",
-  "The best time to push is when the enemy is dead. The second best time is never, apparently, because my team won't push.",
-  "Why is the Turtle the most popular monster? Because everyone wants a piece of him and nobody defends him.",
-  "My hero's ultimate is ready. My courage is not.",
-  "I told my team to group up. They grouped up... in the enemy base. All dead.",
-  "What did the Lord say when we finally killed him? 'See you in 2 minutes.'",
-  "Why do Assassins always blame lag? Because 'I missed' is not in their vocabulary.",
-  "I picked a Tank so my team would survive. My team picked a fight so I would die.",
-  "The draft phase is the only time my team communicates. And it's all to ban my main.",
-  "Why did the Marksman buy boots? To run away from his responsibilities... and the Assassin.",
-  "My win rate is 50%. My other 50% is the enemy team's win rate.",
-  "I don't feed. I provide the enemy team with a balanced diet.",
-  "Why is the bush the best place in the game? Because that's where the comeback starts... and where it ends.",
-  "The enemy Jungler is in our jungle. Our Jungler is in their jungle. Nobody is in their own jungle. It's chaos.",
-  "I used Flicker to escape. I flickered straight into the enemy team.",
-  "What do you call a team that actually listens to pings? A myth.",
-  "My Support follows me everywhere. It's sweet. It's also the only reason I'm alive.",
-  "Why did the player uninstall the game? He reached Mythic and realised there was nothing left to blame.",
-  "The Lord is not a boss. He's a test of who has the better Retribution.",
-  "I have 10,000 coins. I have 0 skins. I have 100% self-control. (I have 0 self-control, I spent it all on emblems.)",
-  "Why do Fighters always dive the tower? Because 'retreat' is not in their dictionary.",
-  "My team said 'defend the base'. I defended the base. Alone. Against five people. For 0.3 seconds.",
-  "What did the minion say to the hero? 'You're welcome for the gold.'",
-  "I don't need a better phone. I need better teammates. And a better phone.",
-  "Why is the mid lane the most dangerous? Because everyone passes through it and nobody wards it.",
-  "The enemy team has a plan. My team has a vibe.",
-  "I pressed the attack button. My hero attacked the minion. The minion attacked me back. I died. The minion is now Mythic.",
-  "Why did the Tank buy a shield? To protect his feelings from his team's blame.",
-  "My favourite hero is the one I haven't fed with yet. That's none of them.",
-  "The best CC is a teammate who disconnects at the start. At least they can't feed.",
-  "Why do Mages love the mid lane? Because it's the closest lane to the blame.",
-  "I got MVP. My team got the loss. We both got what we deserved.",
-  "What do you call a Jungler who never ganks? A farmer.",
-  "My hero has a heal. I use it on myself. Every time. Sorry, team.",
-  "Why did the Assassin buy a map? To find the Marksman hiding behind the Tank.",
-  "The enemy is pushing our base. My team is pushing... the blame onto each other.",
-  "I don't tilt. I just play worse with style.",
-  "Why is the Gold Crab the richest monster? Because everyone kills him for his gold and he never complains.",
-  "My draft was perfect. Then the enemy picked my counter. Then my team picked my counter. Everyone countered me.",
-  "What did the Turtle say to the Lord? 'At least they come for me first.'",
-  "I have a strategy for every situation. It is called 'run'.",
-  "Why do Supports buy wards? To see the gank coming and still die to it.",
-  "The match lasted 25 minutes. My team blamed the Jungler for 26 of them.",
-  "I picked the meta hero. The meta changed. I did not.",
-  "Why did the Marksman stand in the front? Because he thought the Tank was behind him. The Tank was in the bush.",
-  "My KDA is 12-0-3. My team still says I did nothing. The 12 kills were... decorative?",
-  "What do you call a player who surrenders at 5 minutes? Optimistic. (About the next match.)",
-  "The Lord doesn't care about your feelings. He cares about your Retribution timing.",
-  "I bought the battle pass. Now I'm contractually obligated to play every day. Send help.",
-  "Why did the Fighter charge into 1v5? Because the scoreboard said he was fed. The scoreboard lied.",
-  "My team has five roles. My team plays five Marksmen. The roles are a suggestion.",
-  "What did the hero say to the base? 'I'll be back in 30 seconds. Don't get destroyed without me.'",
-  "I don't lose matches. I win the enemy team's confidence.",
-  "Why is the jungle the loneliest place? Because the Jungler is always alone... and always blamed.",
-  "The best play I ever made was pressing surrender. It ended the suffering.",
-  "My emblems are maxed. My skills are not. My excuses are legendary.",
-  "Why did the Mage build full damage? Because 'support' is just damage with extra steps.",
-  "I have a 100% dodge rate. I dodge every team fight. It's called positioning.",
-  "What do you call a team that wins without a Tank? Lucky.",
-  "The enemy Marksman is 10-0. Our Marksman is 0-10. The universe is balanced.",
-  "I finally learned all the heroes' names. Then they released a new one. I give up.",
-];
-
-// ---------------------------------------------------------------------
-// Follow-ups when someone replies to a bot joke (v6.33).
-// ---------------------------------------------------------------------
-const JOKE_REPLIES = [
-  '😂 I know, right?',
-  'Glad someone got it 😆',
-  "That's the one! I have more where that came from.",
-  'You laughed, that counts as a win.',
-  'The Lord approves this message 👑',
-  "See? I'm funny. Don't tell the Jungler.",
-  "😆 Someone finally appreciates my jokes!",
-  'That joke took me 10 minutes to write. Worth it.',
-];
+// v6.40: the 100-joke bank is gone with the scheduled jokes.
+// Jokes now come from the AI on demand (AiChatService). The bank
+// lives in git history at v6.38 and earlier if it is ever wanted back.
 
 // ---------------------------------------------------------------------
 // Quiz bank — 30 MLBB questions. Only well-established facts (roles,
@@ -302,9 +207,7 @@ const QUIZ_QUESTIONS = [
 class FunService {
   constructor() {
     this.activeQuizzes = new Map(); // guildId -> quiz state
-    this.jokeQueues = new Map(); // guildId -> shuffled joke indices
     this.quizQueues = new Map(); // guildId -> shuffled question indices
-    this.jokeMessageIds = new Map(); // guildId -> Set of bot joke message IDs (last 50, for reply-back)
     this.quizWins = new Map(); // guildId -> Map(userId -> { date, count }) — daily paid-win cap
     this.activeLootboxDrops = new Map(); // guildId -> active lootbox drop state
     this.lootboxClaims = new Map(); // guildId -> Map(userId -> { date, count }) — daily drop cap
@@ -336,40 +239,40 @@ class FunService {
   }
 
   // -----------------------------------------------------------------
-  // Startup: create #quiz if missing, then schedule jokes + quiz.
+  // Startup: create #quiz if missing, then schedule the quiz and the
+  // first lootbox drop. v6.40: NO scheduled jokes any more, and the
+  // quiz no longer uses the scheduler — it re-schedules itself
+  // (_scheduleNextQuiz), one timer only, so no two timers can ever
+  // coincide the way the v6.36 double-post did.
   // -----------------------------------------------------------------
   start(client) {
-    const scheduler = container.has('scheduler') ? container.resolve('scheduler') : null;
     const guilds = client && client.guilds && client.guilds.cache ? Array.from(client.guilds.cache.values()) : [];
     for (const guild of guilds) {
       if (!guild || !this.isFunGuild(guild.id)) continue;
       this.ensureQuizChannel(client, guild).catch((err) => {
         console.error('[Fun] ensureQuizChannel failed:', err.message);
       });
-      setTimeout(() => {
-        this.postJoke(client, guild).catch((err) => console.error('[Fun] First joke failed:', err.message));
-      }, JOKE_FIRST_RUN_MS);
-      // v6.36: NO first-run quiz timer. There used to be one at 10 min
-      // after boot, but the scheduler's first quiz also fires at 10 min
-      // — the two coincided and posted TWO quizzes at once (5:51 PM
-      // on 3 Dec 2026). The scheduler alone now posts the first quiz
-      // 10 min after boot, then every 10 min. The first-run joke stays
-      // (5 min, no clash with the scheduler's 10-min first fire).
+      // v6.40: the first quiz lands a random 20–30 min after boot,
+      // then every 20–30 min (was a fixed 10 min on the scheduler).
+      this._scheduleNextQuiz(client, guild);
       // v6.34: first lootbox drop 30 min after boot, then a random
       // 1–3h after each drop resolves (claimed or expired).
       setTimeout(() => {
         this.postLootboxDrop(client, guild).catch((err) => console.error('[Fun] First lootbox drop failed:', err.message));
       }, LOOTBOX_FIRST_RUN_MS);
-      if (scheduler) {
-        scheduler.schedule(`fun-jokes-${guild.id}`, JOKE_INTERVAL_MS, () => {
-          this.postJoke(client, guild).catch((err) => console.error('[Fun] Scheduled joke failed:', err.message));
-        }, false);
-        scheduler.schedule(`fun-quiz-${guild.id}`, QUIZ_INTERVAL_MS, () => {
-          this.postQuiz(client, guild).catch((err) => console.error('[Fun] Scheduled quiz failed:', err.message));
-        }, false);
-      }
     }
-    console.log('[Fun] Jokes + quiz + lootbox drops started (Vyntrix Plays only).');
+    console.log('[Fun] Quiz + lootbox drops started (Vyntrix Plays only).');
+  }
+
+  // v6.40: roll a fresh 20–30 min delay, post one quiz when it fires,
+  // then roll again. The re-schedule happens even if this post was
+  // skipped (a quiz already live), so the chain can never die.
+  _scheduleNextQuiz(client, guild) {
+    const delay = QUIZ_MIN_INTERVAL_MS + Math.floor(Math.random() * (QUIZ_MAX_INTERVAL_MS - QUIZ_MIN_INTERVAL_MS + 1));
+    setTimeout(() => {
+      this.postQuiz(client, guild).catch((err) => console.error('[Fun] Quiz failed:', err.message));
+      this._scheduleNextQuiz(client, guild);
+    }, delay);
   }
 
   // -----------------------------------------------------------------
@@ -417,34 +320,6 @@ class FunService {
     }
   }
 
-  // -----------------------------------------------------------------
-  // Jokes
-  // -----------------------------------------------------------------
-  async postJoke(client, guild) {
-    if (!guild || !this.isFunGuild(guild.id)) return null;
-    const channel = findChannelByName(guild, 'general');
-    if (!channel) {
-      console.warn(`[Fun] No #general channel in "${guild.name}" — joke skipped.`);
-      return null;
-    }
-    const idx = this._nextFromQueue(this.jokeQueues, guild.id, JOKES.length);
-    const joke = JOKES[idx];
-    try {
-      const sent = await channel.send(joke);
-      // Remember the joke's message ID (last 50) so a member replying
-      // to it gets a reply back (v6.33).
-      let ids = this.jokeMessageIds.get(guild.id);
-      if (!ids) { ids = new Set(); this.jokeMessageIds.set(guild.id, ids); }
-      ids.add(sent.id);
-      while (ids.size > 50) ids.delete(ids.values().next().value);
-      console.log(`[Fun] Joke posted in #${channel.name} (${guild.name}).`);
-      return sent;
-    } catch (err) {
-      console.error(`[Fun] Failed to post joke in "${guild.name}":`, err.message);
-      return null;
-    }
-  }
-
   // Daily paid quiz wins for one user (resets when the UTC date changes).
   _quizWinsToday(guildId, userId) {
     const today = new Date().toISOString().slice(0, 10);
@@ -465,8 +340,8 @@ class FunService {
   }
 
   // React to user chat in #general (~1 in 4 messages) so the server
-  // feels alive. v6.33: if the message is a REPLY to one of the bot's
-  // jokes, the bot replies back instead (a random follow-up line).
+  // feels alive. v6.40: the joke reply-back is gone with the
+  // scheduled jokes (there are no bot jokes to reply to any more).
   // Never reacts to bots, commands, DMs or #verify.
   async onMessage(message) {
     try {
@@ -477,16 +352,6 @@ class FunService {
       if (!content || content.startsWith('!') || content.startsWith('/')) return;
       const channel = findChannelByName(message.guild, 'general');
       if (!channel || message.channelId !== channel.id) return;
-      // v6.33: reply-back — the member replied to one of the bot's jokes.
-      const repliedToId = message.reference && message.reference.messageId;
-      if (repliedToId) {
-        const ids = this.jokeMessageIds.get(message.guild.id);
-        if (ids && ids.has(repliedToId) && typeof message.reply === 'function') {
-          const line = JOKE_REPLIES[Math.floor(Math.random() * JOKE_REPLIES.length)];
-          await message.reply(line).catch(() => null);
-          return;
-        }
-      }
       if (Math.random() >= REACT_CHANCE) return;
       const emoji = REACT_EMOJIS[Math.floor(Math.random() * REACT_EMOJIS.length)];
       await message.react(emoji).catch(() => null);
@@ -860,13 +725,13 @@ class FunService {
 }
 
 module.exports = new FunService();
-module.exports.JOKES = JOKES;
-module.exports.JOKE_REPLIES = JOKE_REPLIES;
 module.exports.QUIZ_QUESTIONS = QUIZ_QUESTIONS;
 module.exports.QUIZ_COINS = QUIZ_COINS;
 module.exports.QUIZ_XP = QUIZ_XP;
 module.exports.QUIZ_TIMEOUT_MS = QUIZ_TIMEOUT_MS;
 module.exports.QUIZ_DAILY_WIN_CAP = QUIZ_DAILY_WIN_CAP;
+module.exports.QUIZ_MIN_INTERVAL_MS = QUIZ_MIN_INTERVAL_MS;
+module.exports.QUIZ_MAX_INTERVAL_MS = QUIZ_MAX_INTERVAL_MS;
 module.exports.LOOTBOX_DAILY_CAP = LOOTBOX_DAILY_CAP;
 module.exports.LOOTBOX_EXPIRE_MS = LOOTBOX_EXPIRE_MS;
 module.exports.LOOTBOX_FIRST_RUN_MS = LOOTBOX_FIRST_RUN_MS;

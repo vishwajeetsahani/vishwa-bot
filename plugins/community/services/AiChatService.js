@@ -23,6 +23,14 @@
  * If the API call fails, the bot answers with a short fallback line
  * instead of staying silent, so the member knows it heard them.
  *
+ * v6.40 (4 Dec 2026): jokes on demand. The scheduled jokes are gone
+ * (FunService no longer posts them), so when a member asks the bot
+ * for a joke — "tell me a joke", "a joke please" — the reply comes
+ * from Gemini with a joke-specific prompt, written fresh each time
+ * instead of picked from a fixed bank, so it is not the same joke
+ * every time. Detection is the word "joke" (or "jokes") in the
+ * message; everything else uses the normal prompt.
+ *
  * Scope: Vyntrix Plays ONLY (FUN_GUILD_ID). No DMs, no #verify
  * (the bot never chats there — it is the trap channel), no bots, no
  * commands (! or /). One message in, one reply out — stateless, no
@@ -45,6 +53,25 @@ const SYSTEM_PROMPT = [
   'the Lord, Retribution). Never write a long answer. If you do not',
   'know something, say so briefly and keep it fun.',
 ].join(' ');
+
+// v6.40: when a member asks for a joke, this prompt replaces the
+// normal one. Gemini writes a FRESH joke each time — never a canned
+// line, never one from a list — so asking again gives a different
+// joke. Still 1–2 sentences, MLBB-flavoured.
+const JOKE_SYSTEM_PROMPT = [
+  'You are Vishwa Bot, a fun and friendly Mobile Legends: Bang Bang',
+  '(MLBB) Discord bot in the Vyntrix Plays server.',
+  'Tell a SHORT, original, funny MLBB joke — 1 or 2 sentences at',
+  'most, never more. Make up a NEW joke every time; never repeat a',
+  'joke you have told before and never quote a famous joke. Keep it',
+  'playful and MLBB-flavoured (heroes, ranks, the Lord, Retribution,',
+  'feeding, lag). Just the joke — no intro, no explanation.',
+].join(' ');
+
+// v6.40: the word "joke" (or "jokes") anywhere in the message means
+// the member wants a joke. "joking" does not match — the word
+// boundary after "joke" keeps it out.
+const JOKE_REQUEST_RE = /\bjokes?\b/i;
 
 const FALLBACK_REPLIES = [
   'Hmm, my brain lagged — try again in a sec!',
@@ -97,7 +124,7 @@ class AiChatService {
     return text;
   }
 
-  async askGemini(userText, username) {
+  async askGemini(userText, username, systemPrompt = SYSTEM_PROMPT) {
     const key = process.env.GEMINI_API_KEY;
     if (!key) {
       if (!this._noKeyWarned) {
@@ -111,7 +138,7 @@ class AiChatService {
       return null;
     }
     const body = {
-      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+      systemInstruction: { parts: [{ text: systemPrompt }] },
       contents: [{ parts: [{ text: `${username} says: ${userText}` }] }],
       generationConfig: { maxOutputTokens: MAX_OUTPUT_TOKENS, temperature: 0.9 },
     };
@@ -166,13 +193,12 @@ class AiChatService {
       if (now - last < REPLY_COOLDOWN_MS) return; // one reply per 10s per person
       this.cooldowns.set(message.author.id, now);
       const username = message.author.username || message.author.tag || 'someone';
-      // No key -> stay silent (askGemini already logged the warning
-      // once). The fallback line below is only for a failed API call,
-      // not for a missing key — otherwise the bot would answer "my
-      // brain lagged" to every mention while the key is not set up.
+      // v6.40: a joke request gets the joke prompt, so Gemini writes
+      // a fresh joke instead of a normal reply.
+      const wantsJoke = JOKE_REQUEST_RE.test(text);
       let reply = null;
       if (process.env.GEMINI_API_KEY) {
-        reply = await this.askGemini(text, username);
+        reply = await this.askGemini(text, username, wantsJoke ? JOKE_SYSTEM_PROMPT : SYSTEM_PROMPT);
         if (!reply) {
           reply = FALLBACK_REPLIES[Math.floor(Math.random() * FALLBACK_REPLIES.length)];
         }
@@ -191,6 +217,8 @@ module.exports.AiChatService = AiChatService;
 module.exports.FUN_GUILD_ID = FUN_GUILD_ID;
 module.exports.GEMINI_MODEL = GEMINI_MODEL;
 module.exports.SYSTEM_PROMPT = SYSTEM_PROMPT;
+module.exports.JOKE_SYSTEM_PROMPT = JOKE_SYSTEM_PROMPT;
+module.exports.JOKE_REQUEST_RE = JOKE_REQUEST_RE;
 module.exports.FALLBACK_REPLIES = FALLBACK_REPLIES;
 module.exports.REPLY_COOLDOWN_MS = REPLY_COOLDOWN_MS;
 module.exports.MAX_REPLY_CHARS = MAX_REPLY_CHARS;
